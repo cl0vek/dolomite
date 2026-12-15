@@ -1,0 +1,4383 @@
+// Tests for Dolomite. Run from the package directory:
+//
+//     cave test tests/dolomite_test.cave --dep dolomite=src
+//
+// Each test runs in its own process and passes by returning `true`.
+//
+// Published vectors: xxHash64 (the reference sanity buffer and strings),
+// SplitMix64, jump consistent hash (values from the paper's C function),
+// and the Linux load-average arithmetic. Probabilistic structures are
+// checked against exact models (plain sequences) and against their
+// theoretical error bounds with fixed seeds, so every run is the same.
+// The `test_fuzz_*` tests mutate encodings, fix up the checksum so that
+// the structural checks are reached, and require every decode (and every
+// use of what decodes) to finish without stopping the program.
+
+use std::Option
+use std::Result
+use dolomite::DoloError
+use dolomite::Bloom
+use dolomite::CountingBloom
+use dolomite::Cuckoo
+use dolomite::Xor
+use dolomite::Hll
+use dolomite::MinHash
+use dolomite::CountMin
+use dolomite::TopK
+use dolomite::Kll
+use dolomite::Reservoir
+use dolomite::WeightedReservoir
+use dolomite::HashRing
+use dolomite::Decision
+use dolomite::TokenBucket
+use dolomite::Gcra
+use dolomite::SlidingLog
+use dolomite::SlidingWindow
+use dolomite::Ewma
+use dolomite::DecayAvg
+use dolomite::DecayCounter
+use dolomite::LoadAvg
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+// Stop the program: a failed precondition in a test.
+fn abort() {
+    let v: [i32] = seq_new()
+    print(v[0])
+}
+
+fn b(s: &str) -> bytes {
+    return std::bytes_from_str(s)
+}
+
+fn feq(a: f64, b: f64, tol: f64) -> bool {
+    return std::fabs(a - b) <= tol
+}
+
+// The error code of a result, or 0 when it is Ok.
+fn code<T>(r: Result<T, DoloError>) -> i32 {
+    match r {
+        Ok(v) => { return 0 }
+        Err(e) => { return dolomite::error_code(e) }
+    }
+}
+
+// An independent SplitMix64 for test data.
+struct Rng {
+    s: i64,
+}
+
+fn lsr(x: i64, n: i64) -> i64 {
+    if n == 0 {
+        return x
+    }
+    let m: i64 = -9223372036854775807 - 1
+    return (x >> n) & ~(m >> (n - 1))
+}
+
+fn rnext(r: &mut Rng) -> i64 {
+    r.s = r.s + -7046029254386353131
+    var z = r.s
+    z = (z ^ lsr(z, 30)) * -4658895280553007687
+    z = (z ^ lsr(z, 27)) * -7723592293110705685
+    return z ^ lsr(z, 31)
+}
+
+// A uniform integer in 0..n.
+fn rbelow(r: &mut Rng, n: i64) -> i64 {
+    let x = lsr(rnext(r), 1)
+    return x % n
+}
+
+fn runit(r: &mut Rng) -> f64 {
+    return (lsr(rnext(r), 11) as f64) / 9007199254740992.0
+}
+
+// The reference xxHash sanity buffer: byte i is the top byte of
+// 2654435761 * 11400714785074694797^i.
+fn sanity(n: i32) -> bytes {
+    var out: bytes = seq_new()
+    var g: i64 = 2654435761
+    for i in 0..n {
+        push(out, (lsr(g, 56) & 255) as u8)
+        g = g * -7046029288634856819
+    }
+    return out
+}
+
+// Recompute the trailing checksum of an encoding after editing it.
+fn fix_checksum(d: &mut bytes) {
+    let n = len(d)
+    if n < 8 {
+        return
+    }
+    var h: i64 = 0
+    {
+        let body = d[0:n - 8]
+        h = dolomite::hash_bytes(body, 0)
+    }
+    for i in 0..8 {
+        d[n - 8 + i] = (lsr(h, (8 * i) as i64) & 255) as u8
+    }
+}
+
+// Overwrite 8 little-endian bytes at `at`.
+fn put_at(d: &mut bytes, at: i32, v: i64) {
+    for i in 0..8 {
+        d[at + i] = (lsr(v, (8 * i) as i64) & 255) as u8
+    }
+}
+
+// A copy of `d` with `k` random payload bytes changed and the checksum fixed.
+fn mutate(d: &bytes, r: &mut Rng, k: i32) -> bytes {
+    var c = std::clone_bytes(d)
+    let n = len(c)
+    if n <= 12 {
+        return c
+    }
+    for i in 0..k {
+        let at = 4 + (rbelow(r, (n - 12) as i64) as i32)
+        let mode = rbelow(r, 4)
+        if mode == 0 {
+            c[at] = (rbelow(r, 256)) as u8
+        } else if mode == 1 {
+            c[at] = c[at] ^ 128
+        } else if mode == 2 {
+            c[at] = 255
+        } else {
+            c[at] = 0
+        }
+    }
+    fix_checksum(&mut c)
+    return c
+}
+
+// A copy of `d` cut to `n` bytes with a valid checksum over what is left.
+fn cut(d: &bytes, n: i32) -> bytes {
+    var c: bytes = seq_new()
+    std::append_byte_slice(&mut c, d[0:n])
+    for i in 0..8 {
+        push(c, 0)
+    }
+    fix_checksum(&mut c)
+    return c
+}
+
+fn mk_bloom(n: i64, p: f64, seed: i64) -> Bloom {
+    match dolomite::bloom_new(n, p, seed) {
+        Ok(x) => { return x }
+        Err(e) => { }
+    }
+    abort()
+    return mk_bloom(n, p, seed)
+}
+
+fn mk_cbloom(n: i64, p: f64, seed: i64) -> CountingBloom {
+    match dolomite::cbloom_new(n, p, seed) {
+        Ok(x) => { return x }
+        Err(e) => { }
+    }
+    abort()
+    return mk_cbloom(n, p, seed)
+}
+
+fn mk_cuckoo(cap: i64, fp: i32, seed: i64) -> Cuckoo {
+    match dolomite::cuckoo_new(cap, fp, seed) {
+        Ok(x) => { return x }
+        Err(e) => { }
+    }
+    abort()
+    return mk_cuckoo(cap, fp, seed)
+}
+
+fn mk_xor(keys: &[i64], fp: i32, seed: i64) -> Xor {
+    match dolomite::xor_build(keys, fp, seed) {
+        Ok(x) => { return x }
+        Err(e) => { }
+    }
+    abort()
+    return mk_xor(keys, fp, seed)
+}
+
+fn mk_hll(p: i32, seed: i64) -> Hll {
+    match dolomite::hll_new(p, seed) {
+        Ok(x) => { return x }
+        Err(e) => { }
+    }
+    abort()
+    return mk_hll(p, seed)
+}
+
+fn mk_minhash(k: i32, seed: i64) -> MinHash {
+    match dolomite::minhash_new(k, seed) {
+        Ok(x) => { return x }
+        Err(e) => { }
+    }
+    abort()
+    return mk_minhash(k, seed)
+}
+
+fn mk_cms(w: i64, d: i32, cons: bool, seed: i64) -> CountMin {
+    match dolomite::cms_with_size(w, d, cons, seed) {
+        Ok(x) => { return x }
+        Err(e) => { }
+    }
+    abort()
+    return mk_cms(w, d, cons, seed)
+}
+
+fn mk_topk(cap: i32, seed: i64) -> TopK {
+    match dolomite::topk_new(cap, seed) {
+        Ok(x) => { return x }
+        Err(e) => { }
+    }
+    abort()
+    return mk_topk(cap, seed)
+}
+
+fn mk_kll(k: i32, seed: i64) -> Kll {
+    match dolomite::kll_new(k, seed) {
+        Ok(x) => { return x }
+        Err(e) => { }
+    }
+    abort()
+    return mk_kll(k, seed)
+}
+
+fn mk_res(k: i32, seed: i64) -> Reservoir {
+    match dolomite::reservoir_new(k, seed) {
+        Ok(x) => { return x }
+        Err(e) => { }
+    }
+    abort()
+    return mk_res(k, seed)
+}
+
+fn mk_wres(k: i32, seed: i64) -> WeightedReservoir {
+    match dolomite::wreservoir_new(k, seed) {
+        Ok(x) => { return x }
+        Err(e) => { }
+    }
+    abort()
+    return mk_wres(k, seed)
+}
+
+fn mk_ring(v: i32, seed: i64) -> HashRing {
+    match dolomite::ring_new(v, seed) {
+        Ok(x) => { return x }
+        Err(e) => { }
+    }
+    abort()
+    return mk_ring(v, seed)
+}
+
+fn mk_tb(cap: i64, rate: i64, period: i64, now: i64) -> TokenBucket {
+    match dolomite::token_bucket_new(cap, rate, period, now) {
+        Ok(x) => { return x }
+        Err(e) => { }
+    }
+    abort()
+    return mk_tb(cap, rate, period, now)
+}
+
+fn mk_gcra(interval: i64, burst: i64) -> Gcra {
+    match dolomite::gcra_new(interval, burst) {
+        Ok(x) => { return x }
+        Err(e) => { }
+    }
+    abort()
+    return mk_gcra(interval, burst)
+}
+
+fn mk_slog(limit: i64, window: i64) -> SlidingLog {
+    match dolomite::sliding_log_new(limit, window) {
+        Ok(x) => { return x }
+        Err(e) => { }
+    }
+    abort()
+    return mk_slog(limit, window)
+}
+
+fn mk_swin(limit: i64, window: i64) -> SlidingWindow {
+    match dolomite::sliding_window_new(limit, window) {
+        Ok(x) => { return x }
+        Err(e) => { }
+    }
+    abort()
+    return mk_swin(limit, window)
+}
+
+fn mk_ewma(alpha: f64) -> Ewma {
+    match dolomite::ewma_new(alpha) {
+        Ok(x) => { return x }
+        Err(e) => { }
+    }
+    abort()
+    return mk_ewma(alpha)
+}
+
+fn mk_davg(tau: f64) -> DecayAvg {
+    match dolomite::decay_avg_new(tau) {
+        Ok(x) => { return x }
+        Err(e) => { }
+    }
+    abort()
+    return mk_davg(tau)
+}
+
+fn mk_dcount(h: f64) -> DecayCounter {
+    match dolomite::decay_counter_new(h) {
+        Ok(x) => { return x }
+        Err(e) => { }
+    }
+    abort()
+    return mk_dcount(h)
+}
+
+fn mk_load(e: i64) -> LoadAvg {
+    match dolomite::load_avg_new_fixed(e) {
+        Ok(x) => { return x }
+        Err(e) => { }
+    }
+    abort()
+    return mk_load(e)
+}
+
+// ---------------------------------------------------------------------------
+// Hashing
+// ---------------------------------------------------------------------------
+
+fn sanity_hash(n: i32, seed: i64) -> i64 {
+    let buf = sanity(n)
+    return dolomite::hash_bytes(&buf, seed)
+}
+
+fn test_xxh64_sanity_empty() -> bool {
+    return sanity_hash(0, 0) == -1205034819632174695 && sanity_hash(0, 2654435761) == -6019626452224632849
+}
+
+fn test_xxh64_sanity_len1() -> bool {
+    return sanity_hash(1, 0) == -1642502924627794072 && sanity_hash(1, 2654435761) == 5770343083626050755
+}
+
+fn test_xxh64_sanity_len4() -> bool {
+    return sanity_hash(4, 0) == -7983016419938510866 && sanity_hash(4, 2654435761) == -3842933413364761163
+}
+
+fn test_xxh64_sanity_len8() -> bool {
+    return sanity_hash(8, 0) == -3621750375568305336 && sanity_hash(8, 2654435761) == -140732564924805716
+}
+
+fn test_xxh64_sanity_len14() -> bool {
+    return sanity_hash(14, 0) == -9042422364862794296 && sanity_hash(14, 2654435761) == -4342195760370323984
+}
+
+fn test_xxh64_sanity_len32() -> bool {
+    return sanity_hash(32, 0) == 1779509306286426992 && sanity_hash(32, 2654435761) == -5479970490138369015
+}
+
+fn test_xxh64_sanity_len222() -> bool {
+    return sanity_hash(222, 0) == -5313774165938814604 && sanity_hash(222, 2654435761) == 2363134950989939018
+}
+
+fn test_xxh64_sanity_len2367() -> bool {
+    return sanity_hash(2367, 0) == -6330907834748852863 && sanity_hash(2367, 2654435761) == -6671357438705113286
+}
+
+fn test_xxh64_strings() -> bool {
+    let a = b("a")
+    let abc = b("abc")
+    let md = b("message digest")
+    let alpha = b("abcdefghijklmnopqrstuvwxyz")
+    let fox = b("The quick brown fox jumps over the lazy dog")
+    return dolomite::hash_bytes(&a, 0) == -3292477735350538661 && dolomite::hash_bytes(&abc, 0) == 4952883123889572249 && dolomite::hash_bytes(&md, 0) == 463544382707905470 && dolomite::hash_bytes(&alpha, 0) == -3467223636685257892 && dolomite::hash_bytes(&fox, 0) == 802816344064684476
+}
+
+fn test_xxh64_slice_equals_copy() -> bool {
+    let buf = sanity(100)
+    var copy: bytes = seq_new()
+    std::append_byte_slice(&mut copy, buf[10:77])
+    return dolomite::hash_bytes(buf[10:77], 5) == dolomite::hash_bytes(&copy, 5)
+}
+
+fn test_hash_i64_matches_bytes() -> bool {
+    var r = Rng { s: 1 }
+    for i in 0..500 {
+        let x = rnext(&mut r)
+        let seed = rnext(&mut r)
+        var le: bytes = seq_new()
+        for j in 0..8 {
+            push(le, (lsr(x, (8 * j) as i64) & 255) as u8)
+        }
+        if dolomite::hash_i64(x, seed) != dolomite::hash_bytes(&le, seed) {
+            return false
+        }
+    }
+    return true
+}
+
+fn test_hash_seed_changes_result() -> bool {
+    let a = b("dolomite")
+    return dolomite::hash_bytes(&a, 0) != dolomite::hash_bytes(&a, 1) && dolomite::hash_i64(7, 0) != dolomite::hash_i64(7, 1)
+}
+
+fn test_mix64_splitmix_vectors() -> bool {
+    // The first three outputs of SplitMix64 seeded with 0, and mix64(0).
+    let g: i64 = -7046029254386353131
+    return dolomite::mix64(g) == -2152535657050944081 && dolomite::mix64(g * 2) == 7960286522194355700 && dolomite::mix64(g * 3) == 487617019471545679 && dolomite::mix64(0) == 0 && dolomite::mix64(1) == 6238072747940578789
+}
+
+fn test_mix64_is_injective_sample() -> bool {
+    var out: [i64] = seq_new()
+    for i in 0..5000 {
+        push(out, dolomite::mix64(i as i64))
+    }
+    std::sort_i64(&mut out)
+    for i in 1..len(out) {
+        if out[i] == out[i - 1] {
+            return false
+        }
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// ln and exp
+// ---------------------------------------------------------------------------
+
+fn test_exp_values() -> bool {
+    return dolomite::exp(0.0) == 1.0 && feq(dolomite::exp(1.0), 2.718281828459045, 1.0e-15) && feq(dolomite::exp(-1.0), 0.36787944117144233, 1.0e-16) && feq(dolomite::exp(10.0), 22026.465794806718, 1.0e-11) && feq(dolomite::exp(-20.0), 2.061153622438558e-09, 1.0e-24)
+}
+
+fn test_exp_limits() -> bool {
+    let zero = 0.0
+    let nan = zero / zero
+    let e = dolomite::exp(nan)
+    return dolomite::exp(710.0) > 1.0e308 && dolomite::exp(-746.0) == 0.0 && e != e && dolomite::exp(709.0) < 1.0e308 && dolomite::exp(-740.0) > 0.0
+}
+
+fn test_ln_values() -> bool {
+    return dolomite::ln(1.0) == 0.0 && feq(dolomite::ln(2.0), 0.6931471805599453, 2.0e-16) && feq(dolomite::ln(10.0), 2.302585092994046, 5.0e-16) && feq(dolomite::ln(1.0e-300), -690.7755278982137, 2.0e-13) && feq(dolomite::ln(2.718281828459045), 1.0, 2.0e-16)
+}
+
+fn test_ln_limits() -> bool {
+    let zero = 0.0
+    let inf = 1.0 / zero
+    let a = dolomite::ln(-1.0)
+    let c = dolomite::ln(zero / zero)
+    return dolomite::ln(0.0) < -1.0e308 && a != a && c != c && dolomite::ln(inf) == inf && feq(dolomite::ln(5.0e-324), -744.4400719213812, 1.0e-12)
+}
+
+fn test_exp_ln_round_trip() -> bool {
+    var r = Rng { s: 2 }
+    for i in 0..2000 {
+        let x = runit(&mut r) * 1400.0 - 700.0
+        let y = dolomite::ln(dolomite::exp(x))
+        if !feq(x, y, std::fabs(x) * 1.0e-15 + 1.0e-15) {
+            return false
+        }
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Errors and framing
+// ---------------------------------------------------------------------------
+
+fn test_error_codes_distinct() -> bool {
+    var seen: [i32] = seq_new()
+    push(seen, dolomite::error_code(DoloError::InvalidArgument))
+    push(seen, dolomite::error_code(DoloError::Incompatible))
+    push(seen, dolomite::error_code(DoloError::Truncated))
+    push(seen, dolomite::error_code(DoloError::BadMagic))
+    push(seen, dolomite::error_code(DoloError::WrongKind))
+    push(seen, dolomite::error_code(DoloError::UnsupportedVersion))
+    push(seen, dolomite::error_code(DoloError::BadChecksum))
+    push(seen, dolomite::error_code(DoloError::Corrupt))
+    push(seen, dolomite::error_code(DoloError::BuildFailed))
+    for i in 0..len(seen) {
+        if seen[i] != i + 1 {
+            return false
+        }
+    }
+    return true
+}
+
+fn test_error_messages() -> bool {
+    let m = dolomite::error_message(DoloError::BadChecksum)
+    let n = dolomite::error_message(DoloError::Truncated)
+    return std::bytes_eq_str(&b("checksum mismatch"), &m) && std::bytes_eq_str(&b("data is truncated"), &n)
+}
+
+fn test_encoded_kind() -> bool {
+    let bl = mk_bloom(100, 0.01, 1)
+    let e1 = dolomite::bloom_to_bytes(&bl)
+    let h = mk_hll(10, 1)
+    let e2 = dolomite::hll_to_bytes(&h)
+    let junk = b("not an encoding at all")
+    let short = b("DLB")
+    return dolomite::encoded_kind(&e1) == 'B' && dolomite::encoded_kind(&e2) == 'H' && dolomite::encoded_kind(&junk) == 0 && dolomite::encoded_kind(&short) == 0
+}
+
+fn test_decode_empty_and_short() -> bool {
+    let empty: bytes = seq_new()
+    let short = b("DLB")
+    let junk = b("XY")
+    return code(dolomite::bloom_from_bytes(&empty)) == 3 && code(dolomite::bloom_from_bytes(&short)) == 3 && code(dolomite::bloom_from_bytes(&junk)) == 4
+}
+
+fn test_decode_bad_magic() -> bool {
+    let bl = mk_bloom(100, 0.01, 1)
+    var e = dolomite::bloom_to_bytes(&bl)
+    e[0] = 'X'
+    return code(dolomite::bloom_from_bytes(&e)) == 4
+}
+
+fn test_decode_wrong_kind() -> bool {
+    let bl = mk_bloom(100, 0.01, 1)
+    let e = dolomite::bloom_to_bytes(&bl)
+    return code(dolomite::hll_from_bytes(&e)) == 5 && code(dolomite::cms_from_bytes(&e)) == 5 && code(dolomite::kll_from_bytes(&e)) == 5
+}
+
+fn test_decode_bad_version() -> bool {
+    let bl = mk_bloom(100, 0.01, 1)
+    var e = dolomite::bloom_to_bytes(&bl)
+    e[3] = 2
+    fix_checksum(&mut e)
+    return code(dolomite::bloom_from_bytes(&e)) == 6
+}
+
+fn test_decode_bad_checksum() -> bool {
+    let bl = mk_bloom(100, 0.01, 1)
+    var e = dolomite::bloom_to_bytes(&bl)
+    let at = len(e) / 2
+    e[at] = e[at] ^ 1
+    return code(dolomite::bloom_from_bytes(&e)) == 7
+}
+
+fn test_decode_trailing_bytes() -> bool {
+    let bl = mk_bloom(100, 0.01, 1)
+    let e = dolomite::bloom_to_bytes(&bl)
+    var c: bytes = seq_new()
+    let n = len(e)
+    std::append_byte_slice(&mut c, e[0:n - 8])
+    push(c, 0)
+    for i in 0..8 {
+        push(c, 0)
+    }
+    fix_checksum(&mut c)
+    return code(dolomite::bloom_from_bytes(&c)) == 8
+}
+
+fn test_decode_truncated_payload() -> bool {
+    let bl = mk_bloom(100, 0.01, 1)
+    let e = dolomite::bloom_to_bytes(&bl)
+    let c = cut(&e, 20)
+    let d = cut(&e, 40)
+    return code(dolomite::bloom_from_bytes(&c)) == 3 && code(dolomite::bloom_from_bytes(&d)) == 8
+}
+
+// ---------------------------------------------------------------------------
+// Bloom filter
+// ---------------------------------------------------------------------------
+
+fn test_bloom_optimal_parameters() -> bool {
+    // m = ceil(-n ln p / ln(2)^2), k = round(m / n ln 2).
+    return dolomite::bloom_optimal_bits(1000, 0.01) == 9586 && dolomite::bloom_optimal_hashes(9586, 1000) == 7 && dolomite::bloom_optimal_bits(1000000, 0.001) == 14377588 && dolomite::bloom_optimal_hashes(14377588, 1000000) == 10
+}
+
+fn test_bloom_optimal_bad_arguments() -> bool {
+    return dolomite::bloom_optimal_bits(0, 0.01) == 0 && dolomite::bloom_optimal_bits(10, 0.0) == 0 && dolomite::bloom_optimal_bits(10, 1.0) == 0 && dolomite::bloom_optimal_hashes(0, 5) == 1 && dolomite::bloom_optimal_hashes(1000000, 1) == 32
+}
+
+fn test_bloom_fpp_formula() -> bool {
+    // (1 - e^(-7 * 1000 / 9586))^7 = 0.010034...
+    return feq(dolomite::bloom_fpp(9586, 7, 1000), 0.010034, 0.000002) && dolomite::bloom_fpp(100, 3, 0) == 0.0
+}
+
+fn test_bloom_new_sizes() -> bool {
+    let bl = mk_bloom(1000, 0.01, 0)
+    return bl.bits == 9586 && bl.k == 7 && len(bl.words) == 150 && dolomite::bloom_memory_bytes(&bl) == 1200
+}
+
+fn test_bloom_new_invalid() -> bool {
+    return code(dolomite::bloom_new(0, 0.01, 0)) == 1 && code(dolomite::bloom_new(10, 0.0, 0)) == 1 && code(dolomite::bloom_new(10, 1.5, 0)) == 1 && code(dolomite::bloom_new(10000000000000, 0.0001, 0)) == 1
+}
+
+fn test_bloom_with_size_invalid() -> bool {
+    return code(dolomite::bloom_with_size(0, 3, 0)) == 1 && code(dolomite::bloom_with_size(64, 0, 0)) == 1 && code(dolomite::bloom_with_size(64, 33, 0)) == 1 && code(dolomite::bloom_with_size(17179869185, 3, 0)) == 1 && code(dolomite::bloom_with_size(1, 1, 0)) == 0
+}
+
+fn test_bloom_no_false_negatives() -> bool {
+    var bl = mk_bloom(20000, 0.01, 3)
+    for i in 0..20000 {
+        let x = dolomite::bloom_add_i64(&mut bl, (i * 31) as i64)
+    }
+    for i in 0..20000 {
+        if !dolomite::bloom_contains_i64(&bl, (i * 31) as i64) {
+            return false
+        }
+    }
+    return true
+}
+
+fn test_bloom_false_positive_rate() -> bool {
+    var bl = mk_bloom(20000, 0.01, 3)
+    for i in 0..20000 {
+        let x = dolomite::bloom_add_i64(&mut bl, i as i64)
+    }
+    var fp = 0
+    for i in 0..100000 {
+        if dolomite::bloom_contains_i64(&bl, (1000000 + i) as i64) {
+            fp += 1
+        }
+    }
+    // 1% expected: 1000 of 100000; allow 0.7% to 1.3%.
+    return fp > 700 && fp < 1300
+}
+
+fn test_bloom_add_reports_new() -> bool {
+    var bl = mk_bloom(1000, 0.01, 0)
+    let x = b("apple")
+    let first = dolomite::bloom_add(&mut bl, &x)
+    let second = dolomite::bloom_add(&mut bl, &x)
+    return first && !second && dolomite::bloom_len(&bl) == 1
+}
+
+fn test_bloom_bytes_items() -> bool {
+    var bl = mk_bloom(1000, 0.001, 9)
+    let one = b("alpha")
+    let two = b("beta")
+    let three = b("gamma")
+    let x1 = dolomite::bloom_add(&mut bl, &one)
+    let x2 = dolomite::bloom_add(&mut bl, &two)
+    let x3 = dolomite::bloom_add(&mut bl, &three)
+    let no = b("epsilon")
+    return dolomite::bloom_contains(&bl, &one) && dolomite::bloom_contains(&bl, &three) && !dolomite::bloom_contains(&bl, &no)
+}
+
+fn test_bloom_empty_contains_nothing() -> bool {
+    let bl = mk_bloom(1000, 0.01, 0)
+    for i in 0..1000 {
+        if dolomite::bloom_contains_i64(&bl, i as i64) {
+            return false
+        }
+    }
+    return dolomite::bloom_bit_count(&bl) == 0 && dolomite::bloom_current_fpp(&bl) == 0.0
+}
+
+fn test_bloom_seed_matters() -> bool {
+    var a = mk_bloom(1000, 0.01, 1)
+    var c = mk_bloom(1000, 0.01, 2)
+    let x = dolomite::bloom_add_i64(&mut a, 42)
+    let y = dolomite::bloom_add_i64(&mut c, 42)
+    var same = true
+    for i in 0..len(a.words) {
+        if a.words[i] != c.words[i] {
+            same = false
+        }
+    }
+    return !same && !dolomite::bloom_compatible(&a, &c)
+}
+
+fn test_bloom_estimate_count() -> bool {
+    var bl = mk_bloom(50000, 0.01, 4)
+    for i in 0..30000 {
+        let x = dolomite::bloom_add_i64(&mut bl, i as i64)
+    }
+    let e = dolomite::bloom_estimate_count(&bl)
+    return e > 29400.0 && e < 30600.0
+}
+
+fn test_bloom_estimate_full() -> bool {
+    var bl = mk_bloom_size(64, 2)
+    for i in 0..2000 {
+        let x = dolomite::bloom_add_i64(&mut bl, i as i64)
+    }
+    return dolomite::bloom_bit_count(&bl) == 64 && dolomite::bloom_estimate_count(&bl) > 1.0e308 && dolomite::bloom_current_fpp(&bl) == 1.0
+}
+
+fn mk_bloom_size(bits: i64, k: i32) -> Bloom {
+    match dolomite::bloom_with_size(bits, k, 0) {
+        Ok(x) => { return x }
+        Err(e) => { }
+    }
+    abort()
+    return mk_bloom_size(bits, k)
+}
+
+fn test_bloom_current_fpp_tracks_theory() -> bool {
+    var bl = mk_bloom(10000, 0.02, 4)
+    for i in 0..10000 {
+        let x = dolomite::bloom_add_i64(&mut bl, i as i64)
+    }
+    let cur = dolomite::bloom_current_fpp(&bl)
+    let theory = dolomite::bloom_fpp(bl.bits, bl.k, 10000)
+    return std::fabs(cur - theory) < 0.002
+}
+
+fn test_bloom_union() -> bool {
+    var a = mk_bloom(2000, 0.01, 5)
+    var c = mk_bloom(2000, 0.01, 5)
+    for i in 0..1000 {
+        let x = dolomite::bloom_add_i64(&mut a, i as i64)
+        let y = dolomite::bloom_add_i64(&mut c, (i + 1000) as i64)
+    }
+    if !dolomite::bloom_union(&mut a, &c) {
+        return false
+    }
+    for i in 0..2000 {
+        if !dolomite::bloom_contains_i64(&a, i as i64) {
+            return false
+        }
+    }
+    let n = dolomite::bloom_len(&a)
+    return n > 1900 && n < 2100
+}
+
+fn test_bloom_union_equals_direct() -> bool {
+    var a = mk_bloom(2000, 0.01, 5)
+    var c = mk_bloom(2000, 0.01, 5)
+    var d = mk_bloom(2000, 0.01, 5)
+    for i in 0..700 {
+        let x = dolomite::bloom_add_i64(&mut a, i as i64)
+        let y = dolomite::bloom_add_i64(&mut c, (i * 3) as i64)
+        let z = dolomite::bloom_add_i64(&mut d, i as i64)
+        let w = dolomite::bloom_add_i64(&mut d, (i * 3) as i64)
+    }
+    let ok = dolomite::bloom_union(&mut a, &c)
+    for i in 0..len(a.words) {
+        if a.words[i] != d.words[i] {
+            return false
+        }
+    }
+    return ok
+}
+
+fn test_bloom_intersect() -> bool {
+    var a = mk_bloom(2000, 0.01, 5)
+    var c = mk_bloom(2000, 0.01, 5)
+    for i in 0..1000 {
+        let x = dolomite::bloom_add_i64(&mut a, i as i64)
+        let y = dolomite::bloom_add_i64(&mut c, (i + 500) as i64)
+    }
+    if !dolomite::bloom_intersect(&mut a, &c) {
+        return false
+    }
+    for i in 500..1000 {
+        if !dolomite::bloom_contains_i64(&a, i as i64) {
+            return false
+        }
+    }
+    var present = 0
+    for i in 0..500 {
+        if dolomite::bloom_contains_i64(&a, i as i64) {
+            present += 1
+        }
+    }
+    return present < 100
+}
+
+fn test_bloom_union_incompatible() -> bool {
+    var a = mk_bloom(2000, 0.01, 5)
+    let c = mk_bloom(3000, 0.01, 5)
+    let d = mk_bloom(2000, 0.01, 6)
+    let x = dolomite::bloom_add_i64(&mut a, 1)
+    let before = dolomite::bloom_bit_count(&a)
+    return !dolomite::bloom_union(&mut a, &c) && !dolomite::bloom_intersect(&mut a, &d) && dolomite::bloom_bit_count(&a) == before
+}
+
+fn test_bloom_clear() -> bool {
+    var a = mk_bloom(100, 0.01, 5)
+    for i in 0..100 {
+        let x = dolomite::bloom_add_i64(&mut a, i as i64)
+    }
+    dolomite::bloom_clear(&mut a)
+    return dolomite::bloom_bit_count(&a) == 0 && dolomite::bloom_len(&a) == 0 && !dolomite::bloom_contains_i64(&a, 5)
+}
+
+fn test_bloom_hash_api() -> bool {
+    var a = mk_bloom(100, 0.01, 5)
+    let added = dolomite::bloom_add_hash(&mut a, 123456789)
+    return added && dolomite::bloom_contains_hash(&a, 123456789) && !dolomite::bloom_contains_hash(&a, 987654321)
+}
+
+fn test_bloom_round_trip() -> bool {
+    var a = mk_bloom(5000, 0.01, 77)
+    for i in 0..3000 {
+        let x = dolomite::bloom_add_i64(&mut a, (i * 7) as i64)
+    }
+    let e = dolomite::bloom_to_bytes(&a)
+    match dolomite::bloom_from_bytes(&e) {
+        Ok(c) => {
+            if c.bits != a.bits || c.k != a.k || c.seed != a.seed || c.items != a.items {
+                return false
+            }
+            for i in 0..len(a.words) {
+                if a.words[i] != c.words[i] {
+                    return false
+                }
+            }
+            let again = dolomite::bloom_to_bytes(&c)
+            return std::bytes_eq(&e, &again)
+        }
+        Err(x) => { return false }
+    }
+}
+
+fn test_bloom_decode_rejects_tail_bits() -> bool {
+    let a = mk_bloom_size(70, 2)
+    var e = dolomite::bloom_to_bytes(&a)
+    // Header 4 + bits 8 + k 4 + seed 8 + items 8 = 32; the second word
+    // holds bits 64..69, so bit 70 is past the end.
+    put_at(&mut e, 40, 64)
+    fix_checksum(&mut e)
+    return code(dolomite::bloom_from_bytes(&e)) == 8
+}
+
+fn test_bloom_decode_rejects_bad_k() -> bool {
+    let a = mk_bloom_size(70, 2)
+    var e = dolomite::bloom_to_bytes(&a)
+    e[12] = 40
+    fix_checksum(&mut e)
+    return code(dolomite::bloom_from_bytes(&e)) == 8
+}
+
+fn test_bloom_decode_huge_size() -> bool {
+    let a = mk_bloom_size(70, 2)
+    var e = dolomite::bloom_to_bytes(&a)
+    put_at(&mut e, 4, 17179869184)
+    fix_checksum(&mut e)
+    return code(dolomite::bloom_from_bytes(&e)) == 8
+}
+
+// ---------------------------------------------------------------------------
+// Counting Bloom filter
+// ---------------------------------------------------------------------------
+
+fn test_cbloom_add_remove() -> bool {
+    var c = mk_cbloom(1000, 0.01, 1)
+    let x = b("item")
+    dolomite::cbloom_add(&mut c, &x)
+    let had = dolomite::cbloom_contains(&c, &x)
+    let removed = dolomite::cbloom_remove(&mut c, &x)
+    return had && removed && !dolomite::cbloom_contains(&c, &x) && dolomite::cbloom_len(&c) == 0
+}
+
+fn test_cbloom_remove_absent() -> bool {
+    var c = mk_cbloom(1000, 0.01, 1)
+    let x = b("never")
+    return !dolomite::cbloom_remove(&mut c, &x) && dolomite::cbloom_len(&c) == 0
+}
+
+fn test_cbloom_counts_multiplicity() -> bool {
+    var c = mk_cbloom(1000, 0.01, 1)
+    for i in 0..5 {
+        dolomite::cbloom_add_i64(&mut c, 99)
+    }
+    let five = dolomite::cbloom_count_i64(&c, 99)
+    let r = dolomite::cbloom_remove_i64(&mut c, 99)
+    return five == 5 && r && dolomite::cbloom_count_i64(&c, 99) == 4
+}
+
+fn test_cbloom_model() -> bool {
+    // Add and remove random items; every item with a positive true count
+    // must be reported present and counted at least that often.
+    var c = mk_cbloom(3000, 0.01, 2)
+    var counts: [i32] = seq_new()
+    for i in 0..500 {
+        push(counts, 0)
+    }
+    var r = Rng { s: 3 }
+    for step in 0..20000 {
+        let item = rbelow(&mut r, 500) as i32
+        if rbelow(&mut r, 3) == 0 && counts[item] > 0 {
+            if !dolomite::cbloom_remove_i64(&mut c, item as i64) {
+                return false
+            }
+            counts[item] = counts[item] - 1
+        } else if counts[item] < 200 {
+            dolomite::cbloom_add_i64(&mut c, item as i64)
+            counts[item] = counts[item] + 1
+        }
+    }
+    for i in 0..500 {
+        if counts[i] > 0 && dolomite::cbloom_count_i64(&c, i as i64) < counts[i] {
+            return false
+        }
+    }
+    return true
+}
+
+fn test_cbloom_saturates() -> bool {
+    var c = mk_cbloom(100, 0.01, 1)
+    for i in 0..300 {
+        dolomite::cbloom_add_i64(&mut c, 5)
+    }
+    let at = dolomite::cbloom_count_i64(&c, 5)
+    for i in 0..300 {
+        let r = dolomite::cbloom_remove_i64(&mut c, 5)
+    }
+    // Saturated counters stick: the item stays present.
+    return at == 255 && dolomite::cbloom_contains_i64(&c, 5)
+}
+
+fn test_cbloom_false_positive_rate() -> bool {
+    var c = mk_cbloom(10000, 0.01, 2)
+    for i in 0..10000 {
+        dolomite::cbloom_add_i64(&mut c, i as i64)
+    }
+    var fp = 0
+    for i in 0..50000 {
+        if dolomite::cbloom_contains_i64(&c, (i + 100000) as i64) {
+            fp += 1
+        }
+    }
+    return fp > 350 && fp < 650
+}
+
+fn test_cbloom_merge() -> bool {
+    var a = mk_cbloom(1000, 0.01, 2)
+    var c = mk_cbloom(1000, 0.01, 2)
+    dolomite::cbloom_add_i64(&mut a, 1)
+    dolomite::cbloom_add_i64(&mut c, 1)
+    dolomite::cbloom_add_i64(&mut c, 2)
+    let ok = dolomite::cbloom_merge(&mut a, &c)
+    return ok && dolomite::cbloom_count_i64(&a, 1) == 2 && dolomite::cbloom_contains_i64(&a, 2) && dolomite::cbloom_len(&a) == 3
+}
+
+fn test_cbloom_merge_incompatible() -> bool {
+    var a = mk_cbloom(1000, 0.01, 2)
+    let c = mk_cbloom(1000, 0.01, 3)
+    return !dolomite::cbloom_merge(&mut a, &c)
+}
+
+fn test_cbloom_merge_saturates() -> bool {
+    var a = mk_cbloom(100, 0.01, 2)
+    for i in 0..200 {
+        dolomite::cbloom_add_i64(&mut a, 7)
+    }
+    let c = dolomite::cbloom_to_bytes(&a)
+    match dolomite::cbloom_from_bytes(&c) {
+        Ok(d) => {
+            let ok = dolomite::cbloom_merge(&mut a, &d)
+            return ok && dolomite::cbloom_count_i64(&a, 7) == 255
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_cbloom_clear_and_memory() -> bool {
+    var a = mk_cbloom(1000, 0.01, 2)
+    dolomite::cbloom_add_i64(&mut a, 7)
+    dolomite::cbloom_clear(&mut a)
+    return !dolomite::cbloom_contains_i64(&a, 7) && dolomite::cbloom_memory_bytes(&a) == 9586
+}
+
+fn test_cbloom_invalid() -> bool {
+    return code(dolomite::cbloom_new(0, 0.1, 0)) == 1 && code(dolomite::cbloom_with_size(0, 1, 0)) == 1 && code(dolomite::cbloom_with_size(10, 33, 0)) == 1 && code(dolomite::cbloom_with_size(1073741825, 3, 0)) == 1
+}
+
+fn test_cbloom_round_trip() -> bool {
+    var a = mk_cbloom(1000, 0.01, 2)
+    for i in 0..500 {
+        dolomite::cbloom_add_i64(&mut a, (i % 50) as i64)
+    }
+    let e = dolomite::cbloom_to_bytes(&a)
+    match dolomite::cbloom_from_bytes(&e) {
+        Ok(c) => {
+            let again = dolomite::cbloom_to_bytes(&c)
+            return std::bytes_eq(&e, &again) && dolomite::cbloom_count_i64(&c, 3) >= 10
+        }
+        Err(x) => { return false }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cuckoo filter
+// ---------------------------------------------------------------------------
+
+fn test_cuckoo_sizes() -> bool {
+    let a = mk_cuckoo(900, 16, 0)
+    let c = mk_cuckoo(1000000, 12, 0)
+    // 900 / 4 = 225 -> 256 buckets; 900 / 1024 = 0.88 <= 0.96. 1000000 / 4 =
+    // 250000 -> 262144 buckets: 1000000 / 1048576 = 0.954 <= 0.96.
+    return a.buckets == 256 && dolomite::cuckoo_slot_count(&a) == 1024 && c.buckets == 262144 && dolomite::cuckoo_memory_bytes(&a) == 2048
+}
+
+fn test_cuckoo_doubles_when_tight() -> bool {
+    // 1000 items in 256 buckets would be 97.7% full: doubled to 512.
+    let a = mk_cuckoo(983, 16, 0)
+    let c = mk_cuckoo(984, 8, 0)
+    let d = mk_cuckoo(1000, 8, 0)
+    return a.buckets == 256 && c.buckets == 512 && d.buckets == 512
+}
+
+fn test_cuckoo_invalid() -> bool {
+    return code(dolomite::cuckoo_new(0, 16, 0)) == 1 && code(dolomite::cuckoo_new(100, 3, 0)) == 1 && code(dolomite::cuckoo_new(100, 17, 0)) == 1 && code(dolomite::cuckoo_new(536870913, 8, 0)) == 1
+}
+
+fn test_cuckoo_insert_contains_remove() -> bool {
+    var c = mk_cuckoo(100, 16, 1)
+    let x = b("cuckoo")
+    let ins = dolomite::cuckoo_insert(&mut c, &x)
+    let has = dolomite::cuckoo_contains(&c, &x)
+    let rem = dolomite::cuckoo_remove(&mut c, &x)
+    return ins && has && rem && !dolomite::cuckoo_contains(&c, &x) && dolomite::cuckoo_len(&c) == 0
+}
+
+fn test_cuckoo_remove_absent() -> bool {
+    var c = mk_cuckoo(100, 16, 1)
+    let x = dolomite::cuckoo_insert_i64(&mut c, 1)
+    return !dolomite::cuckoo_remove_i64(&mut c, 2) && dolomite::cuckoo_len(&c) == 1
+}
+
+fn test_cuckoo_duplicates_are_counted() -> bool {
+    var c = mk_cuckoo(100, 16, 1)
+    for i in 0..3 {
+        let x = dolomite::cuckoo_insert_i64(&mut c, 5)
+    }
+    let r1 = dolomite::cuckoo_remove_i64(&mut c, 5)
+    let r2 = dolomite::cuckoo_remove_i64(&mut c, 5)
+    let still = dolomite::cuckoo_contains_i64(&c, 5)
+    let r3 = dolomite::cuckoo_remove_i64(&mut c, 5)
+    return r1 && r2 && still && r3 && !dolomite::cuckoo_contains_i64(&c, 5)
+}
+
+fn test_cuckoo_at_most_eight_copies() -> bool {
+    var c = mk_cuckoo(1000, 16, 1)
+    var ok = 0
+    for i in 0..20 {
+        if dolomite::cuckoo_insert_i64(&mut c, 5) {
+            ok += 1
+        }
+    }
+    // Eight fit in the two buckets; the ninth is kept aside and fills the
+    // filter, after which inserts fail.
+    return ok == 9 && dolomite::cuckoo_is_full(&c) && dolomite::cuckoo_len(&c) == 9
+}
+
+fn test_cuckoo_fills_to_high_load() -> bool {
+    var c = mk_cuckoo(10000, 16, 2)
+    var n: i64 = 0
+    while dolomite::cuckoo_insert_i64(&mut c, n) {
+        n += 1
+    }
+    // Buckets of four reach about 95% load before the first failure.
+    let load = dolomite::cuckoo_load_factor(&c)
+    // The insert that filled it succeeded (its fingerprint is kept aside).
+    return load > 0.9 && dolomite::cuckoo_is_full(&c) && dolomite::cuckoo_len(&c) == n
+}
+
+fn test_cuckoo_full_keeps_every_item() -> bool {
+    var c = mk_cuckoo(4000, 16, 3)
+    var n: i64 = 0
+    while dolomite::cuckoo_insert_i64(&mut c, n * 13) {
+        n += 1
+    }
+    // The last successful insert left one fingerprint kept aside.
+    for i in 0..n {
+        if !dolomite::cuckoo_contains_i64(&c, i * 13) {
+            return false
+        }
+    }
+    return true
+}
+
+fn test_cuckoo_full_insert_changes_nothing() -> bool {
+    var c = mk_cuckoo(400, 16, 3)
+    var n: i64 = 0
+    while dolomite::cuckoo_insert_i64(&mut c, n) {
+        n += 1
+    }
+    let before = dolomite::cuckoo_to_bytes(&c)
+    let x = dolomite::cuckoo_insert_i64(&mut c, 999999)
+    let after = dolomite::cuckoo_to_bytes(&c)
+    return !x && std::bytes_eq(&before, &after)
+}
+
+fn test_cuckoo_remove_makes_room() -> bool {
+    var c = mk_cuckoo(400, 16, 3)
+    var n: i64 = 0
+    while dolomite::cuckoo_insert_i64(&mut c, n) {
+        n += 1
+    }
+    for i in 0..20 {
+        let r = dolomite::cuckoo_remove_i64(&mut c, i as i64)
+        if !r {
+            return false
+        }
+    }
+    let again = dolomite::cuckoo_insert_i64(&mut c, 1000000)
+    var all = true
+    for i in 20..n {
+        if !dolomite::cuckoo_contains_i64(&c, i) {
+            all = false
+        }
+    }
+    return again && all && !dolomite::cuckoo_is_full(&c)
+}
+
+fn test_cuckoo_model() -> bool {
+    // Random inserts and removes of known items: no false negatives ever,
+    // and the count matches the model.
+    var c = mk_cuckoo(2000, 12, 4)
+    var present: [bool] = seq_new()
+    for i in 0..1500 {
+        push(present, false)
+    }
+    var live: i64 = 0
+    var r = Rng { s: 5 }
+    for step in 0..30000 {
+        let item = rbelow(&mut r, 1500) as i32
+        if present[item] {
+            if !dolomite::cuckoo_remove_i64(&mut c, item as i64) {
+                return false
+            }
+            present[item] = false
+            live -= 1
+        } else {
+            if !dolomite::cuckoo_insert_i64(&mut c, item as i64) {
+                return false
+            }
+            present[item] = true
+            live += 1
+        }
+        if step % 1000 == 0 {
+            for i in 0..1500 {
+                if present[i] && !dolomite::cuckoo_contains_i64(&c, i as i64) {
+                    return false
+                }
+            }
+        }
+    }
+    return dolomite::cuckoo_len(&c) == live
+}
+
+fn test_cuckoo_false_positive_bound() -> bool {
+    var c = mk_cuckoo(20000, 8, 6)
+    for i in 0..19000 {
+        let x = dolomite::cuckoo_insert_i64(&mut c, i as i64)
+    }
+    var fp = 0
+    for i in 0..100000 {
+        if dolomite::cuckoo_contains_i64(&c, (i + 10000000) as i64) {
+            fp += 1
+        }
+    }
+    // Bound 8 / 256 = 3.1%; at this load about 2 * 4 * 0.58 / 255 = 1.8%.
+    return fp < 3125 && fp > 1000
+}
+
+fn test_cuckoo_clear() -> bool {
+    var c = mk_cuckoo(100, 16, 1)
+    for i in 0..50 {
+        let x = dolomite::cuckoo_insert_i64(&mut c, i as i64)
+    }
+    dolomite::cuckoo_clear(&mut c)
+    return dolomite::cuckoo_len(&c) == 0 && !dolomite::cuckoo_contains_i64(&c, 3)
+}
+
+fn test_cuckoo_round_trip() -> bool {
+    var c = mk_cuckoo(500, 12, 7)
+    var n: i64 = 0
+    while dolomite::cuckoo_insert_i64(&mut c, n) {
+        n += 1
+    }
+    let e = dolomite::cuckoo_to_bytes(&c)
+    match dolomite::cuckoo_from_bytes(&e) {
+        Ok(d) => {
+            var all = true
+            for i in 0..n {
+                if !dolomite::cuckoo_contains_i64(&d, i) {
+                    all = false
+                }
+            }
+            return all && dolomite::cuckoo_is_full(&d) && dolomite::cuckoo_len(&d) == n
+        }
+        Err(x) => { return false }
+    }
+}
+
+fn test_cuckoo_decode_checks_count() -> bool {
+    var c = mk_cuckoo(100, 16, 7)
+    let x = dolomite::cuckoo_insert_i64(&mut c, 1)
+    var e = dolomite::cuckoo_to_bytes(&c)
+    // count is at offset 4 + 8 + 4 + 8 = 24.
+    put_at(&mut e, 24, 2)
+    fix_checksum(&mut e)
+    return code(dolomite::cuckoo_from_bytes(&e)) == 8
+}
+
+fn test_cuckoo_decode_checks_fingerprint_width() -> bool {
+    var c = mk_cuckoo(100, 8, 7)
+    let x = dolomite::cuckoo_insert_i64(&mut c, 1)
+    var e = dolomite::cuckoo_to_bytes(&c)
+    let n = len(e)
+    // Make a slot hold a 9-bit fingerprint: the last slot's high byte.
+    e[n - 9] = 1
+    fix_checksum(&mut e)
+    return code(dolomite::cuckoo_from_bytes(&e)) == 8
+}
+
+// ---------------------------------------------------------------------------
+// XOR filter
+// ---------------------------------------------------------------------------
+
+fn test_xor_contains_all_keys() -> bool {
+    var keys: [i64] = seq_new()
+    var r = Rng { s: 8 }
+    for i in 0..50000 {
+        push(keys, rnext(&mut r))
+    }
+    let f = mk_xor(&keys, 8, 1)
+    for k in keys {
+        if !dolomite::xor_contains_i64(&f, k) {
+            return false
+        }
+    }
+    return dolomite::xor_len(&f) == 50000
+}
+
+fn test_xor8_false_positive_rate() -> bool {
+    var keys: [i64] = seq_new()
+    for i in 0..50000 {
+        push(keys, (i * 2) as i64)
+    }
+    let f = mk_xor(&keys, 8, 1)
+    var fp = 0
+    for i in 0..200000 {
+        if dolomite::xor_contains_i64(&f, (i * 2 + 1) as i64) {
+            fp += 1
+        }
+    }
+    // 1 / 256 of 200000 = 781.
+    return fp > 650 && fp < 920
+}
+
+fn test_xor16_false_positive_rate() -> bool {
+    var keys: [i64] = seq_new()
+    for i in 0..20000 {
+        push(keys, (i * 2) as i64)
+    }
+    let f = mk_xor(&keys, 16, 1)
+    var fp = 0
+    for i in 0..400000 {
+        if dolomite::xor_contains_i64(&f, (i * 2 + 1) as i64) {
+            fp += 1
+        }
+    }
+    // 1 / 65536 of 400000 = 6.1.
+    return fp < 20
+}
+
+fn test_xor_size() -> bool {
+    var keys: [i64] = seq_new()
+    for i in 0..10000 {
+        push(keys, i as i64)
+    }
+    let f = mk_xor(&keys, 8, 1)
+    let g = mk_xor(&keys, 16, 1)
+    // capacity = 32 + ceil(1.23 * 10000) = 12332, block 4110, 12330 slots.
+    return dolomite::xor_memory_bytes(&f) == 12330 && dolomite::xor_memory_bytes(&g) == 24660
+}
+
+fn test_xor_duplicates() -> bool {
+    var keys: [i64] = seq_new()
+    for i in 0..3000 {
+        push(keys, (i % 1000) as i64)
+    }
+    let f = mk_xor(&keys, 8, 1)
+    for i in 0..1000 {
+        if !dolomite::xor_contains_i64(&f, i as i64) {
+            return false
+        }
+    }
+    return dolomite::xor_len(&f) == 1000
+}
+
+fn test_xor_empty_and_tiny() -> bool {
+    let none: [i64] = seq_new()
+    let f = mk_xor(&none, 8, 1)
+    var one: [i64] = seq_new()
+    push(one, 42)
+    let g = mk_xor(&one, 8, 1)
+    var fp = 0
+    for i in 0..1000 {
+        if dolomite::xor_contains_i64(&f, i as i64) {
+            fp += 1
+        }
+    }
+    return dolomite::xor_len(&f) == 0 && fp < 20 && dolomite::xor_contains_i64(&g, 42)
+}
+
+fn test_xor_bytes() -> bool {
+    var items: [bytes] = seq_new()
+    push(items, b("red"))
+    push(items, b("green"))
+    push(items, b("blue"))
+    match dolomite::xor_build_bytes(&items, 16, 3) {
+        Ok(f) => {
+            let red = b("red")
+            let pink = b("pink")
+            return dolomite::xor_contains(&f, &red) && !dolomite::xor_contains(&f, &pink)
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_xor_invalid_width() -> bool {
+    let none: [i64] = seq_new()
+    return code(dolomite::xor_build(&none, 12, 0)) == 1 && code(dolomite::xor_build(&none, 32, 0)) == 1
+}
+
+fn test_xor_seed_independence() -> bool {
+    var keys: [i64] = seq_new()
+    for i in 0..5000 {
+        push(keys, i as i64)
+    }
+    let f = mk_xor(&keys, 8, 1)
+    let g = mk_xor(&keys, 8, 2)
+    for i in 0..5000 {
+        if !dolomite::xor_contains_i64(&g, i as i64) {
+            return false
+        }
+    }
+    return f.hash_seed != g.hash_seed
+}
+
+fn test_xor_round_trip() -> bool {
+    var keys: [i64] = seq_new()
+    for i in 0..3000 {
+        push(keys, (i * 17) as i64)
+    }
+    let f = mk_xor(&keys, 16, 4)
+    let e = dolomite::xor_to_bytes(&f)
+    match dolomite::xor_from_bytes(&e) {
+        Ok(g) => {
+            for k in keys {
+                if !dolomite::xor_contains_i64(&g, k) {
+                    return false
+                }
+            }
+            return dolomite::xor_len(&g) == 3000
+        }
+        Err(x) => { return false }
+    }
+}
+
+fn test_xor_decode_rejects_bad_width() -> bool {
+    var keys: [i64] = seq_new()
+    push(keys, 1)
+    let f = mk_xor(&keys, 8, 4)
+    var e = dolomite::xor_to_bytes(&f)
+    e[12] = 12
+    fix_checksum(&mut e)
+    return code(dolomite::xor_from_bytes(&e)) == 8
+}
+
+// ---------------------------------------------------------------------------
+// HyperLogLog
+// ---------------------------------------------------------------------------
+
+fn test_hll_invalid_precision() -> bool {
+    return code(dolomite::hll_new(3, 0)) == 1 && code(dolomite::hll_new(19, 0)) == 1 && code(dolomite::hll_new(4, 0)) == 0 && code(dolomite::hll_new(18, 0)) == 0
+}
+
+fn test_hll_standard_error() -> bool {
+    return feq(dolomite::hll_standard_error(14), 0.008125, 1.0e-9) && feq(dolomite::hll_standard_error(4), 0.26, 1.0e-12)
+}
+
+fn test_hll_empty() -> bool {
+    let h = mk_hll(14, 0)
+    return dolomite::hll_estimate(&h) == 0.0 && dolomite::hll_count(&h) == 0 && dolomite::hll_is_sparse(&h) && dolomite::hll_memory_bytes(&h) == 0
+}
+
+fn test_hll_small_counts_exact() -> bool {
+    // In sparse form (precision 25) small counts come out almost exact.
+    var h = mk_hll(14, 1)
+    for i in 0..1000 {
+        dolomite::hll_add_i64(&mut h, i as i64)
+        let n = (i + 1) as f64
+        let e = dolomite::hll_estimate(&h)
+        if std::fabs(e - n) > 0.5 + n * 0.0005 {
+            return false
+        }
+    }
+    return dolomite::hll_is_sparse(&h)
+}
+
+fn test_hll_duplicates_ignored() -> bool {
+    var h = mk_hll(12, 1)
+    for i in 0..10000 {
+        dolomite::hll_add_i64(&mut h, (i % 100) as i64)
+    }
+    return dolomite::hll_count(&h) == 100
+}
+
+fn test_hll_goes_dense() -> bool {
+    var h = mk_hll(10, 1)
+    for i in 0..300 {
+        dolomite::hll_add_i64(&mut h, i as i64)
+    }
+    let e = dolomite::hll_to_bytes(&h)
+    // 300 > 1024 / 4 entries: dense once the pending entries are merged.
+    var g = mk_hll(10, 1)
+    for i in 0..5000 {
+        dolomite::hll_add_i64(&mut g, i as i64)
+    }
+    return !dolomite::hll_is_sparse(&g) && dolomite::hll_memory_bytes(&g) == 1024
+}
+
+fn hll_rel_error(p: i32, n: i64, seed: i64) -> f64 {
+    var h = mk_hll(p, seed)
+    for i in 0..n {
+        dolomite::hll_add_i64(&mut h, i)
+    }
+    return (dolomite::hll_estimate(&h) - (n as f64)) / (n as f64)
+}
+
+fn test_hll_accuracy_p12() -> bool {
+    // 1.04 / 64 = 1.6%; every one of these within 4 standard errors.
+    var worst = 0.0
+    var cards: [i64] = seq_new()
+    push(cards, 5000)
+    push(cards, 20000)
+    push(cards, 100000)
+    push(cards, 400000)
+    for c in cards {
+        for s in 0..3 {
+            let e = std::fabs(hll_rel_error(12, c, s as i64))
+            worst = std::fmax(worst, e)
+        }
+    }
+    return worst < 0.065
+}
+
+fn test_hll_accuracy_p14_large() -> bool {
+    let e = hll_rel_error(14, 2000000, 9)
+    return std::fabs(e) < 0.0325
+}
+
+fn test_hll_accuracy_p4() -> bool {
+    // Few registers: 26% standard error, but no bias blow-up.
+    var sum = 0.0
+    for s in 0..40 {
+        sum = sum + hll_rel_error(4, 2000, s as i64)
+    }
+    return std::fabs(sum / 40.0) < 0.15
+}
+
+fn test_hll_mean_error_unbiased() -> bool {
+    // Averaged over seeds the relative error should be near 0 across the
+    // sparse-to-dense transition and the small-range region.
+    var cards: [i64] = seq_new()
+    push(cards, 200)
+    push(cards, 1500)
+    push(cards, 3000)
+    push(cards, 10000)
+    for c in cards {
+        var sum = 0.0
+        for s in 0..20 {
+            sum = sum + hll_rel_error(10, c, (s * 7 + 1) as i64)
+        }
+        if std::fabs(sum / 20.0) > 0.02 {
+            return false
+        }
+    }
+    return true
+}
+
+fn test_hll_bytes_items() -> bool {
+    var h = mk_hll(14, 3)
+    let a = b("alpha")
+    let c = b("beta")
+    dolomite::hll_add(&mut h, &a)
+    dolomite::hll_add(&mut h, &c)
+    dolomite::hll_add(&mut h, &a)
+    return dolomite::hll_count(&h) == 2
+}
+
+fn test_hll_hash_api_matches() -> bool {
+    var h = mk_hll(14, 3)
+    var g = mk_hll(14, 3)
+    for i in 0..500 {
+        dolomite::hll_add_i64(&mut h, i as i64)
+        dolomite::hll_add_hash(&mut g, dolomite::hash_i64(i as i64, 3))
+    }
+    return dolomite::hll_estimate(&h) == dolomite::hll_estimate(&g)
+}
+
+// The merged sketch equals the sketch of both streams: same estimate.
+fn hll_merge_case(p: i32, na: i64, nb: i64) -> bool {
+    var a = mk_hll(p, 5)
+    var c = mk_hll(p, 5)
+    var both = mk_hll(p, 5)
+    for i in 0..na {
+        dolomite::hll_add_i64(&mut a, i)
+        dolomite::hll_add_i64(&mut both, i)
+    }
+    for i in 0..nb {
+        dolomite::hll_add_i64(&mut c, i + na / 2)
+        dolomite::hll_add_i64(&mut both, i + na / 2)
+    }
+    if !dolomite::hll_merge(&mut a, &c) {
+        return false
+    }
+    // Force both to their final forms by encoding.
+    let ea = dolomite::hll_estimate(&a)
+    let eb = dolomite::hll_estimate(&both)
+    if dolomite::hll_is_sparse(&a) != dolomite::hll_is_sparse(&both) {
+        // A merged sparse sketch may convert at a different moment; compare
+        // after converting the other through a dense merge.
+        return std::fabs(ea - eb) <= 0.02 * eb + 1.0
+    }
+    return ea == eb
+}
+
+fn test_hll_merge_sparse_sparse() -> bool {
+    return hll_merge_case(14, 300, 400)
+}
+
+fn test_hll_merge_dense_dense() -> bool {
+    return hll_merge_case(10, 20000, 30000)
+}
+
+fn test_hll_merge_sparse_into_dense() -> bool {
+    return hll_merge_case(10, 20000, 100)
+}
+
+fn test_hll_merge_dense_into_sparse() -> bool {
+    return hll_merge_case(10, 50, 20000)
+}
+
+fn test_hll_merge_dense_exact_registers() -> bool {
+    var a = mk_hll(8, 5)
+    var c = mk_hll(8, 5)
+    var both = mk_hll(8, 5)
+    for i in 0..5000 {
+        dolomite::hll_add_i64(&mut a, i as i64)
+        dolomite::hll_add_i64(&mut c, (i * 3) as i64)
+        dolomite::hll_add_i64(&mut both, i as i64)
+        dolomite::hll_add_i64(&mut both, (i * 3) as i64)
+    }
+    let ok = dolomite::hll_merge(&mut a, &c)
+    return ok && std::bytes_eq(&a.registers, &both.registers)
+}
+
+fn test_hll_merge_incompatible() -> bool {
+    var a = mk_hll(10, 5)
+    let c = mk_hll(11, 5)
+    let d = mk_hll(10, 6)
+    return !dolomite::hll_merge(&mut a, &c) && !dolomite::hll_merge(&mut a, &d) && dolomite::hll_compatible(&a, &a)
+}
+
+fn test_hll_merge_empty() -> bool {
+    var a = mk_hll(10, 5)
+    for i in 0..100 {
+        dolomite::hll_add_i64(&mut a, i as i64)
+    }
+    let before = dolomite::hll_estimate(&a)
+    let e = mk_hll(10, 5)
+    let ok = dolomite::hll_merge(&mut a, &e)
+    return ok && dolomite::hll_estimate(&a) == before
+}
+
+fn test_hll_clear() -> bool {
+    var a = mk_hll(10, 5)
+    for i in 0..10000 {
+        dolomite::hll_add_i64(&mut a, i as i64)
+    }
+    dolomite::hll_clear(&mut a)
+    return dolomite::hll_count(&a) == 0 && dolomite::hll_is_sparse(&a)
+}
+
+fn test_hll_round_trip_sparse() -> bool {
+    var a = mk_hll(14, 5)
+    for i in 0..777 {
+        dolomite::hll_add_i64(&mut a, i as i64)
+    }
+    let e = dolomite::hll_to_bytes(&a)
+    match dolomite::hll_from_bytes(&e) {
+        Ok(c) => {
+            let again = dolomite::hll_to_bytes(&c)
+            return dolomite::hll_is_sparse(&c) && dolomite::hll_estimate(&c) == dolomite::hll_estimate(&a) && std::bytes_eq(&e, &again)
+        }
+        Err(x) => { return false }
+    }
+}
+
+fn test_hll_round_trip_dense() -> bool {
+    var a = mk_hll(12, 5)
+    for i in 0..50000 {
+        dolomite::hll_add_i64(&mut a, i as i64)
+    }
+    let e = dolomite::hll_to_bytes(&a)
+    match dolomite::hll_from_bytes(&e) {
+        Ok(c) => {
+            return !dolomite::hll_is_sparse(&c) && dolomite::hll_estimate(&c) == dolomite::hll_estimate(&a) && len(e) == 4 + 1 + 8 + 1 + 4096 + 8
+        }
+        Err(x) => { return false }
+    }
+}
+
+fn test_hll_decoded_keeps_counting() -> bool {
+    var a = mk_hll(12, 5)
+    for i in 0..500 {
+        dolomite::hll_add_i64(&mut a, i as i64)
+    }
+    let e = dolomite::hll_to_bytes(&a)
+    match dolomite::hll_from_bytes(&e) {
+        Ok(c0) => {
+            var c = c0
+            for i in 500..20000 {
+                dolomite::hll_add_i64(&mut a, i as i64)
+                dolomite::hll_add_i64(&mut c, i as i64)
+            }
+            return dolomite::hll_estimate(&c) == dolomite::hll_estimate(&a)
+        }
+        Err(x) => { return false }
+    }
+}
+
+fn test_hll_decode_rejects_big_register() -> bool {
+    var a = mk_hll(4, 5)
+    for i in 0..1000 {
+        dolomite::hll_add_i64(&mut a, i as i64)
+    }
+    var e = dolomite::hll_to_bytes(&a)
+    // Registers start at 4 + 1 + 8 + 1 = 14; 62 > 65 - 4.
+    e[14] = 62
+    fix_checksum(&mut e)
+    return code(dolomite::hll_from_bytes(&e)) == 8
+}
+
+fn test_hll_decode_rejects_unsorted_sparse() -> bool {
+    var a = mk_hll(14, 5)
+    for i in 0..10 {
+        dolomite::hll_add_i64(&mut a, i as i64)
+    }
+    var e = dolomite::hll_to_bytes(&a)
+    // Entries start at 4 + 1 + 8 + 1 + 4 = 18; copy entry 1 over entry 0's
+    // place after entry 1, so they are out of order.
+    for i in 0..4 {
+        let t = e[18 + i]
+        e[18 + i] = e[22 + i]
+        e[22 + i] = t
+    }
+    fix_checksum(&mut e)
+    return code(dolomite::hll_from_bytes(&e)) == 8
+}
+
+fn test_hll_decode_rejects_bad_precision() -> bool {
+    let a = mk_hll(14, 5)
+    var e = dolomite::hll_to_bytes(&a)
+    e[4] = 20
+    fix_checksum(&mut e)
+    return code(dolomite::hll_from_bytes(&e)) == 8
+}
+
+// ---------------------------------------------------------------------------
+// MinHash
+// ---------------------------------------------------------------------------
+
+fn jaccard_of(a: &MinHash, c: &MinHash) -> f64 {
+    match dolomite::minhash_jaccard(a, c) {
+        Ok(j) => { return j }
+        Err(e) => { return -1.0 }
+    }
+}
+
+fn test_minhash_identical_sets() -> bool {
+    var a = mk_minhash(128, 1)
+    var c = mk_minhash(128, 1)
+    for i in 0..1000 {
+        dolomite::minhash_add_i64(&mut a, i as i64)
+        dolomite::minhash_add_i64(&mut c, (999 - i) as i64)
+    }
+    return jaccard_of(&a, &c) == 1.0
+}
+
+fn test_minhash_disjoint_sets() -> bool {
+    var a = mk_minhash(256, 1)
+    var c = mk_minhash(256, 1)
+    for i in 0..1000 {
+        dolomite::minhash_add_i64(&mut a, i as i64)
+        dolomite::minhash_add_i64(&mut c, (i + 5000) as i64)
+    }
+    return jaccard_of(&a, &c) < 0.02
+}
+
+fn test_minhash_estimate_accuracy() -> bool {
+    // |A| = |B| = 3000 sharing 1000: J = 1000 / 5000 = 0.2.
+    // Standard error sqrt(0.2 * 0.8 / 1024) = 0.0125.
+    var a = mk_minhash(1024, 2)
+    var c = mk_minhash(1024, 2)
+    for i in 0..3000 {
+        dolomite::minhash_add_i64(&mut a, i as i64)
+        dolomite::minhash_add_i64(&mut c, (i + 2000) as i64)
+    }
+    return feq(jaccard_of(&a, &c), 0.2, 0.05)
+}
+
+fn test_minhash_many_similarities() -> bool {
+    // Across overlaps, the estimate stays within 4 standard errors.
+    var r = Rng { s: 3 }
+    for t in 0..8 {
+        let shared = 500 + rbelow(&mut r, 2000)
+        let only = 500 + rbelow(&mut r, 1000)
+        var a = mk_minhash(512, t as i64)
+        var c = mk_minhash(512, t as i64)
+        for i in 0..shared {
+            dolomite::minhash_add_i64(&mut a, i)
+            dolomite::minhash_add_i64(&mut c, i)
+        }
+        for i in 0..only {
+            dolomite::minhash_add_i64(&mut a, 100000 + i)
+            dolomite::minhash_add_i64(&mut c, 200000 + i)
+        }
+        let j = (shared as f64) / ((shared + 2 * only) as f64)
+        let se = std::sqrt(j * (1.0 - j) / 512.0)
+        if !feq(jaccard_of(&a, &c), j, 4.0 * se) {
+            return false
+        }
+    }
+    return true
+}
+
+fn test_minhash_bytes_items() -> bool {
+    var a = mk_minhash(64, 1)
+    var c = mk_minhash(64, 1)
+    let x = b("x")
+    let y = b("y")
+    dolomite::minhash_add(&mut a, &x)
+    dolomite::minhash_add(&mut a, &y)
+    dolomite::minhash_add(&mut c, &y)
+    dolomite::minhash_add(&mut c, &x)
+    return jaccard_of(&a, &c) == 1.0
+}
+
+fn test_minhash_empty() -> bool {
+    let a = mk_minhash(64, 1)
+    let c = mk_minhash(64, 1)
+    var d = mk_minhash(64, 1)
+    dolomite::minhash_add_i64(&mut d, 1)
+    return jaccard_of(&a, &c) == 1.0 && jaccard_of(&a, &d) == 0.0
+}
+
+fn test_minhash_incompatible() -> bool {
+    let a = mk_minhash(64, 1)
+    let c = mk_minhash(65, 1)
+    let d = mk_minhash(64, 2)
+    return code(dolomite::minhash_jaccard(&a, &c)) == 2 && code(dolomite::minhash_jaccard(&a, &d)) == 2
+}
+
+fn test_minhash_merge_is_union() -> bool {
+    var a = mk_minhash(128, 1)
+    var c = mk_minhash(128, 1)
+    var both = mk_minhash(128, 1)
+    for i in 0..500 {
+        dolomite::minhash_add_i64(&mut a, i as i64)
+        dolomite::minhash_add_i64(&mut c, (i + 300) as i64)
+        dolomite::minhash_add_i64(&mut both, i as i64)
+        dolomite::minhash_add_i64(&mut both, (i + 300) as i64)
+    }
+    let ok = dolomite::minhash_merge(&mut a, &c)
+    return ok && jaccard_of(&a, &both) == 1.0
+}
+
+fn test_minhash_invalid() -> bool {
+    return code(dolomite::minhash_new(0, 1)) == 1 && code(dolomite::minhash_new(65537, 1)) == 1
+}
+
+fn test_minhash_round_trip() -> bool {
+    var a = mk_minhash(100, 9)
+    for i in 0..300 {
+        dolomite::minhash_add_i64(&mut a, i as i64)
+    }
+    let e = dolomite::minhash_to_bytes(&a)
+    match dolomite::minhash_from_bytes(&e) {
+        Ok(c) => { return jaccard_of(&a, &c) == 1.0 && dolomite::minhash_k(&c) == 100 && dolomite::minhash_memory_bytes(&c) == 800 }
+        Err(x) => { return false }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Count-Min sketch
+// ---------------------------------------------------------------------------
+
+fn test_cms_dimensions() -> bool {
+    match dolomite::cms_new(0.001, 0.01, false, 1) {
+        Ok(c) => {
+            // ceil(e / 0.001) = 2719, ceil(ln 100) = 5.
+            return c.width == 2719 && c.depth == 5 && dolomite::cms_memory_bytes(&c) == 108760 && feq(dolomite::cms_epsilon(&c), 0.0009997, 0.0000001) && feq(dolomite::cms_delta(&c), 0.006737946999085467, 1.0e-12)
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_cms_invalid() -> bool {
+    return code(dolomite::cms_new(0.0, 0.1, false, 0)) == 1 && code(dolomite::cms_new(0.1, 1.0, false, 0)) == 1 && code(dolomite::cms_with_size(0, 3, false, 0)) == 1 && code(dolomite::cms_with_size(10, 65, false, 0)) == 1 && code(dolomite::cms_with_size(268435456, 2, false, 0)) == 1
+}
+
+fn test_cms_exact_when_sparse() -> bool {
+    var c = mk_cms(10000, 5, false, 1)
+    let x = dolomite::cms_add_i64(&mut c, 7, 3)
+    let y = dolomite::cms_add_i64(&mut c, 7, 4)
+    let z = dolomite::cms_add_i64(&mut c, 8, 1)
+    return dolomite::cms_estimate_i64(&c, 7) == 7 && dolomite::cms_estimate_i64(&c, 8) == 1 && dolomite::cms_estimate_i64(&c, 9) == 0 && dolomite::cms_total(&c) == 8
+}
+
+fn test_cms_negative_count_refused() -> bool {
+    var c = mk_cms(100, 3, false, 1)
+    let x = dolomite::cms_add_i64(&mut c, 7, -1)
+    return !x && dolomite::cms_total(&c) == 0
+}
+
+fn cms_never_under(cons: bool) -> bool {
+    var c = mk_cms(200, 4, cons, 2)
+    var truth: [i64] = seq_new()
+    for i in 0..2000 {
+        push(truth, 0)
+    }
+    var r = Rng { s: 11 }
+    for step in 0..50000 {
+        // A skewed stream: small items are frequent.
+        let a = rbelow(&mut r, 2000)
+        let item = (a * a) / 2000
+        let add = 1 + rbelow(&mut r, 3)
+        let ok = dolomite::cms_add_i64(&mut c, item, add)
+        truth[item] = truth[item] + add
+    }
+    for i in 0..2000 {
+        if dolomite::cms_estimate_i64(&c, i as i64) < truth[i] {
+            return false
+        }
+    }
+    return true
+}
+
+fn test_cms_never_underestimates() -> bool {
+    return cms_never_under(false)
+}
+
+fn test_cms_conservative_never_underestimates() -> bool {
+    return cms_never_under(true)
+}
+
+fn test_cms_conservative_is_tighter() -> bool {
+    var plain = mk_cms(100, 4, false, 2)
+    var cons = mk_cms(100, 4, true, 2)
+    var r = Rng { s: 12 }
+    for step in 0..30000 {
+        let item = rbelow(&mut r, 3000)
+        let x = dolomite::cms_add_i64(&mut plain, item, 1)
+        let y = dolomite::cms_add_i64(&mut cons, item, 1)
+    }
+    var over_plain: i64 = 0
+    var over_cons: i64 = 0
+    for i in 0..3000 {
+        let a = dolomite::cms_estimate_i64(&plain, i as i64)
+        let c = dolomite::cms_estimate_i64(&cons, i as i64)
+        if c > a {
+            return false
+        }
+        over_plain = over_plain + a
+        over_cons = over_cons + c
+    }
+    return over_cons < over_plain
+}
+
+fn test_cms_error_bound_holds() -> bool {
+    // With epsilon = e / width, at most a delta share of items may exceed
+    // true + epsilon * total.
+    var c = mk_cms(272, 5, false, 3)
+    var truth: [i64] = seq_new()
+    for i in 0..5000 {
+        push(truth, 0)
+    }
+    var r = Rng { s: 13 }
+    for step in 0..100000 {
+        let item = rbelow(&mut r, 5000)
+        let x = dolomite::cms_add_i64(&mut c, item, 1)
+        truth[item] = truth[item] + 1
+    }
+    let bound = dolomite::cms_epsilon(&c) * (dolomite::cms_total(&c) as f64)
+    var bad = 0
+    for i in 0..5000 {
+        let over = dolomite::cms_estimate_i64(&c, i as i64) - truth[i]
+        if (over as f64) > bound {
+            bad += 1
+        }
+    }
+    return (bad as f64) / 5000.0 <= dolomite::cms_delta(&c)
+}
+
+fn test_cms_bytes_items() -> bool {
+    var c = mk_cms(1000, 4, false, 3)
+    let x = b("GET /")
+    let y = b("POST /login")
+    let a = dolomite::cms_add(&mut c, &x, 5)
+    let d = dolomite::cms_add(&mut c, &y, 2)
+    return dolomite::cms_estimate(&c, &x) == 5 && dolomite::cms_estimate(&c, &y) == 2 && dolomite::cms_estimate_hash(&c, dolomite::hash_bytes(&x, 3)) == 5
+}
+
+fn test_cms_saturates() -> bool {
+    var c = mk_cms(10, 2, false, 3)
+    let big: i64 = 9223372036854775000
+    let x = dolomite::cms_add_i64(&mut c, 1, big)
+    let y = dolomite::cms_add_i64(&mut c, 1, big)
+    return dolomite::cms_estimate_i64(&c, 1) == 9223372036854775807 && dolomite::cms_total(&c) == 9223372036854775807
+}
+
+fn test_cms_merge() -> bool {
+    var a = mk_cms(500, 4, false, 3)
+    var c = mk_cms(500, 4, false, 3)
+    var both = mk_cms(500, 4, false, 3)
+    for i in 0..3000 {
+        let x = dolomite::cms_add_i64(&mut a, (i % 700) as i64, 1)
+        let y = dolomite::cms_add_i64(&mut c, (i % 300) as i64, 2)
+        let z = dolomite::cms_add_i64(&mut both, (i % 700) as i64, 1)
+        let w = dolomite::cms_add_i64(&mut both, (i % 300) as i64, 2)
+    }
+    let ok = dolomite::cms_merge(&mut a, &c)
+    for i in 0..len(a.counts) {
+        if a.counts[i] != both.counts[i] {
+            return false
+        }
+    }
+    return ok && dolomite::cms_total(&a) == dolomite::cms_total(&both)
+}
+
+fn test_cms_merge_incompatible() -> bool {
+    var a = mk_cms(500, 4, false, 3)
+    let c = mk_cms(501, 4, false, 3)
+    let d = mk_cms(500, 4, false, 4)
+    return !dolomite::cms_merge(&mut a, &c) && !dolomite::cms_merge(&mut a, &d)
+}
+
+fn test_cms_clear() -> bool {
+    var a = mk_cms(50, 4, true, 3)
+    let x = dolomite::cms_add_i64(&mut a, 1, 10)
+    dolomite::cms_clear(&mut a)
+    return dolomite::cms_estimate_i64(&a, 1) == 0 && dolomite::cms_total(&a) == 0
+}
+
+fn test_cms_round_trip() -> bool {
+    var a = mk_cms(64, 3, true, 3)
+    for i in 0..1000 {
+        let x = dolomite::cms_add_i64(&mut a, (i % 37) as i64, 1)
+    }
+    let e = dolomite::cms_to_bytes(&a)
+    match dolomite::cms_from_bytes(&e) {
+        Ok(c) => {
+            let again = dolomite::cms_to_bytes(&c)
+            return std::bytes_eq(&e, &again) && c.conservative && dolomite::cms_estimate_i64(&c, 5) == dolomite::cms_estimate_i64(&a, 5)
+        }
+        Err(x) => { return false }
+    }
+}
+
+fn test_cms_decode_rejects_counter_above_total() -> bool {
+    var a = mk_cms(4, 1, false, 3)
+    let x = dolomite::cms_add_i64(&mut a, 1, 5)
+    var e = dolomite::cms_to_bytes(&a)
+    // counters start at 4 + 8 + 4 + 8 + 1 + 8 = 33.
+    put_at(&mut e, 33, 6)
+    fix_checksum(&mut e)
+    return code(dolomite::cms_from_bytes(&e)) == 8
+}
+
+// ---------------------------------------------------------------------------
+// Space-Saving top-k
+// ---------------------------------------------------------------------------
+
+fn test_topk_exact_when_room() -> bool {
+    var t = mk_topk(10, 1)
+    for i in 0..100 {
+        let x = dolomite::topk_add_i64(&mut t, (i % 5) as i64, 1)
+    }
+    for i in 0..5 {
+        let s = dolomite::topk_index_i64(&t, i as i64)
+        if s < 0 || t.counts[s] != 20 || t.errors[s] != 0 {
+            return false
+        }
+    }
+    return dolomite::topk_len(&t) == 5 && dolomite::topk_total(&t) == 100 && dolomite::topk_min_count(&t) == 0
+}
+
+fn test_topk_finds_heavy_hitters() -> bool {
+    var t = mk_topk(20, 1)
+    var r = Rng { s: 20 }
+    for i in 0..100000 {
+        var item = 1000 + rbelow(&mut r, 100000)
+        let pick = rbelow(&mut r, 100)
+        if pick < 10 {
+            item = 1
+        } else if pick < 17 {
+            item = 2
+        } else if pick < 22 {
+            item = 3
+        }
+        let x = dolomite::topk_add_i64(&mut t, item, 1)
+    }
+    let top = dolomite::topk_top(&t, 3)
+    return len(top) == 3 && dolomite::topk_key_i64(&t, top[0]) == 1 && dolomite::topk_key_i64(&t, top[1]) == 2 && dolomite::topk_key_i64(&t, top[2]) == 3
+}
+
+fn test_topk_bounds_against_model() -> bool {
+    // counts >= true >= counts - errors for every monitored item, and every
+    // item with true count > total / capacity is monitored.
+    var t = mk_topk(50, 2)
+    var truth: [i64] = seq_new()
+    for i in 0..3000 {
+        push(truth, 0)
+    }
+    var r = Rng { s: 21 }
+    for step in 0..60000 {
+        let a = rbelow(&mut r, 3000)
+        let item = (a * a * a) / 9000000
+        let add = 1 + rbelow(&mut r, 2)
+        let x = dolomite::topk_add_i64(&mut t, item, add)
+        truth[item] = truth[item] + add
+    }
+    let total = dolomite::topk_total(&t)
+    for s in 0..dolomite::topk_len(&t) {
+        let k = dolomite::topk_key_i64(&t, s)
+        let tv = truth[k]
+        if t.counts[s] < tv || t.counts[s] - t.errors[s] > tv {
+            return false
+        }
+    }
+    for i in 0..3000 {
+        if truth[i] * 50 > total && dolomite::topk_index_i64(&t, i as i64) < 0 {
+            return false
+        }
+        if dolomite::topk_index_i64(&t, i as i64) < 0 && truth[i] > dolomite::topk_min_count(&t) {
+            return false
+        }
+    }
+    return true
+}
+
+fn test_topk_table_survives_churn() -> bool {
+    // Constant eviction exercises deletion from the hash table: every
+    // monitored key must still be found, and no other.
+    var t = mk_topk(16, 3)
+    var r = Rng { s: 22 }
+    for step in 0..20000 {
+        let x = dolomite::topk_add_i64(&mut t, rbelow(&mut r, 500), 1)
+        if step % 97 == 0 {
+            for s in 0..dolomite::topk_len(&t) {
+                let k = dolomite::topk_key_i64(&t, s)
+                if dolomite::topk_index_i64(&t, k) != s {
+                    return false
+                }
+            }
+        }
+    }
+    var monitored = 0
+    for i in 0..500 {
+        if dolomite::topk_index_i64(&t, i as i64) >= 0 {
+            monitored += 1
+        }
+    }
+    return monitored == 16
+}
+
+fn test_topk_heap_min_is_smallest() -> bool {
+    var t = mk_topk(30, 3)
+    var r = Rng { s: 23 }
+    for step in 0..5000 {
+        let x = dolomite::topk_add_i64(&mut t, rbelow(&mut r, 200), 1 + rbelow(&mut r, 5))
+    }
+    var lo: i64 = 9223372036854775807
+    for s in 0..dolomite::topk_len(&t) {
+        if t.counts[s] < lo {
+            lo = t.counts[s]
+        }
+    }
+    return dolomite::topk_min_count(&t) == lo
+}
+
+fn test_topk_bytes_keys() -> bool {
+    var t = mk_topk(3, 3)
+    let a = b("/index.html")
+    let c = b("/about")
+    let x = dolomite::topk_add(&mut t, &a, 5)
+    let y = dolomite::topk_add(&mut t, &c, 2)
+    let z = dolomite::topk_add(&mut t, &a, 1)
+    let top = dolomite::topk_top(&t, 1)
+    let k = &t.keys[top[0]]
+    return std::bytes_eq(k, &a) && dolomite::topk_count(&t, &a) == 6 && dolomite::topk_count(&t, &c) == 2
+}
+
+fn test_topk_count_zero_refused() -> bool {
+    var t = mk_topk(3, 3)
+    let x = dolomite::topk_add_i64(&mut t, 1, 0)
+    let y = dolomite::topk_add_i64(&mut t, 1, -5)
+    return !x && !y && dolomite::topk_len(&t) == 0
+}
+
+fn test_topk_eviction_inherits_error() -> bool {
+    var t = mk_topk(2, 3)
+    let a = dolomite::topk_add_i64(&mut t, 1, 5)
+    let c = dolomite::topk_add_i64(&mut t, 2, 3)
+    let d = dolomite::topk_add_i64(&mut t, 3, 1)
+    // 3 replaces 2 (count 3): count 4, error 3.
+    let s = dolomite::topk_index_i64(&t, 3)
+    return s >= 0 && t.counts[s] == 4 && t.errors[s] == 3 && dolomite::topk_index_i64(&t, 2) < 0
+}
+
+fn test_topk_top_ordering() -> bool {
+    var t = mk_topk(10, 3)
+    for i in 1..8 {
+        let x = dolomite::topk_add_i64(&mut t, i as i64, (i * 10) as i64)
+    }
+    let top = dolomite::topk_top(&t, 100)
+    if len(top) != 7 {
+        return false
+    }
+    for i in 1..len(top) {
+        if t.counts[top[i]] > t.counts[top[i - 1]] {
+            return false
+        }
+    }
+    return dolomite::topk_key_i64(&t, top[0]) == 7
+}
+
+fn test_topk_guaranteed() -> bool {
+    var t = mk_topk(5, 3)
+    let a = dolomite::topk_add_i64(&mut t, 1, 100)
+    let c = dolomite::topk_add_i64(&mut t, 2, 50)
+    for i in 10..30 {
+        let x = dolomite::topk_add_i64(&mut t, i as i64, 1)
+    }
+    let s1 = dolomite::topk_index_i64(&t, 1)
+    let s2 = dolomite::topk_index_i64(&t, 2)
+    return dolomite::topk_is_guaranteed(&t, s1, 1) && dolomite::topk_is_guaranteed(&t, s2, 2) && !dolomite::topk_is_guaranteed(&t, s2, 1) && !dolomite::topk_is_guaranteed(&t, 99, 1)
+}
+
+fn test_topk_invalid() -> bool {
+    return code(dolomite::topk_new(0, 1)) == 1 && code(dolomite::topk_new(16777217, 1)) == 1
+}
+
+fn test_topk_round_trip() -> bool {
+    var t = mk_topk(8, 4)
+    var r = Rng { s: 24 }
+    for step in 0..3000 {
+        let x = dolomite::topk_add_i64(&mut t, rbelow(&mut r, 40), 1)
+    }
+    let e = dolomite::topk_to_bytes(&t)
+    match dolomite::topk_from_bytes(&e) {
+        Ok(u0) => {
+            var u = u0
+            for s in 0..dolomite::topk_len(&t) {
+                let k = dolomite::topk_key_i64(&t, s)
+                let su = dolomite::topk_index_i64(&u, k)
+                if su < 0 || u.counts[su] != t.counts[s] || u.errors[su] != t.errors[s] {
+                    return false
+                }
+            }
+            // Keeps working after decoding.
+            for step in 0..3000 {
+                let x = dolomite::topk_add_i64(&mut u, rbelow(&mut r, 40), 1)
+            }
+            return dolomite::topk_total(&u) == 6000 && dolomite::topk_min_count(&u) > 0
+        }
+        Err(x) => { return false }
+    }
+}
+
+fn test_topk_decode_rejects_duplicate_keys() -> bool {
+    var t = mk_topk(4, 4)
+    let x = dolomite::topk_add_i64(&mut t, 1, 3)
+    let y = dolomite::topk_add_i64(&mut t, 2, 3)
+    var e = dolomite::topk_to_bytes(&t)
+    // Each slot is 4 + 8 key bytes + 8 + 8; the keys start at 28 and 56.
+    // Make the second key equal the first.
+    e[60] = 1
+    fix_checksum(&mut e)
+    return code(dolomite::topk_from_bytes(&e)) == 8
+}
+
+fn test_topk_decode_rejects_error_above_count() -> bool {
+    var t = mk_topk(4, 4)
+    let x = dolomite::topk_add_i64(&mut t, 1, 3)
+    var e = dolomite::topk_to_bytes(&t)
+    // error of slot 0 at 28 + 4 + 8 + 8 = 48.
+    put_at(&mut e, 48, 4)
+    fix_checksum(&mut e)
+    return code(dolomite::topk_from_bytes(&e)) == 8
+}
+
+// ---------------------------------------------------------------------------
+// KLL
+// ---------------------------------------------------------------------------
+
+fn test_kll_invalid() -> bool {
+    return code(dolomite::kll_new(7, 0)) == 1 && code(dolomite::kll_new(65536, 0)) == 1 && code(dolomite::kll_new(200, 0)) == 0
+}
+
+fn test_kll_empty() -> bool {
+    let s = mk_kll(200, 0)
+    let q = dolomite::kll_quantile(&s, 0.5)
+    let mn = dolomite::kll_min(&s)
+    return q != q && mn != mn && dolomite::kll_rank(&s, 1.0) == 0.0 && dolomite::kll_len(&s) == 0
+}
+
+fn test_kll_small_is_exact() -> bool {
+    var s = mk_kll(200, 0)
+    for i in 0..101 {
+        let x = dolomite::kll_add(&mut s, ((i * 37) % 101) as f64)
+    }
+    return dolomite::kll_quantile(&s, 0.5) == 50.0 && dolomite::kll_quantile(&s, 0.0) == 0.0 && dolomite::kll_quantile(&s, 1.0) == 100.0 && dolomite::kll_rank(&s, 49.0) == 50.0 / 101.0 && dolomite::kll_retained(&s) == 101
+}
+
+fn test_kll_nan_refused() -> bool {
+    var s = mk_kll(200, 0)
+    let zero = 0.0
+    let x = dolomite::kll_add(&mut s, zero / zero)
+    return !x && dolomite::kll_len(&s) == 0
+}
+
+fn test_kll_min_max_exact() -> bool {
+    var s = mk_kll(50, 1)
+    var r = Rng { s: 30 }
+    var lo = 1.0e300
+    var hi = -1.0e300
+    for i in 0..100000 {
+        let v = runit(&mut r) * 1000.0 - 500.0
+        lo = std::fmin(lo, v)
+        hi = std::fmax(hi, v)
+        let x = dolomite::kll_add(&mut s, v)
+    }
+    return dolomite::kll_min(&s) == lo && dolomite::kll_max(&s) == hi && dolomite::kll_quantile(&s, 0.0) == lo && dolomite::kll_quantile(&s, 1.0) == hi
+}
+
+fn kll_max_rank_error(k: i32, n: i32, seed: i64) -> f64 {
+    var s = mk_kll(k, seed)
+    // A permutation of 0..n, so the true rank of value v is (v + 1) / n.
+    var r = Rng { s: seed + 100 }
+    var vals: [i64] = seq_new()
+    for i in 0..n {
+        push(vals, i as i64)
+    }
+    var i = n - 1
+    while i > 0 {
+        let j = rbelow(&mut r, (i + 1) as i64) as i32
+        swap(vals, i, j)
+        i -= 1
+    }
+    for v in vals {
+        let x = dolomite::kll_add(&mut s, v as f64)
+    }
+    var worst = 0.0
+    var q = 0
+    while q < n {
+        let est = dolomite::kll_rank(&s, q as f64)
+        let truth = ((q + 1) as f64) / (n as f64)
+        worst = std::fmax(worst, std::fabs(est - truth))
+        q += n / 200
+    }
+    return worst
+}
+
+fn test_kll_rank_error_k200() -> bool {
+    return kll_max_rank_error(200, 200000, 1) < 0.02
+}
+
+fn test_kll_rank_error_k50() -> bool {
+    return kll_max_rank_error(50, 100000, 2) < 0.07
+}
+
+fn test_kll_space_is_bounded() -> bool {
+    var s = mk_kll(200, 3)
+    for i in 0..1000000 {
+        let x = dolomite::kll_add(&mut s, (i % 9973) as f64)
+    }
+    return dolomite::kll_retained(&s) < 700 && dolomite::kll_len(&s) == 1000000 && dolomite::kll_memory_bytes(&s) < 8000
+}
+
+fn test_kll_quantiles_batch_matches_single() -> bool {
+    var s = mk_kll(100, 4)
+    var r = Rng { s: 31 }
+    for i in 0..50000 {
+        let x = dolomite::kll_add(&mut s, runit(&mut r))
+    }
+    var qs: [f64] = seq_new()
+    push(qs, 0.01)
+    push(qs, 0.5)
+    push(qs, 0.9)
+    push(qs, 0.999)
+    let got = dolomite::kll_quantiles(&s, &qs)
+    for i in 0..4 {
+        if got[i] != dolomite::kll_quantile(&s, qs[i]) {
+            return false
+        }
+    }
+    return feq(got[1], 0.5, 0.03) && feq(got[2], 0.9, 0.03)
+}
+
+fn test_kll_quantile_rank_consistent() -> bool {
+    var s = mk_kll(200, 5)
+    for i in 0..100000 {
+        let x = dolomite::kll_add(&mut s, ((i * 7919) % 100000) as f64)
+    }
+    var q = 0.05
+    while q < 1.0 {
+        let v = dolomite::kll_quantile(&s, q)
+        if dolomite::kll_rank(&s, v) < q - 1.0e-12 {
+            return false
+        }
+        q += 0.05
+    }
+    return true
+}
+
+fn test_kll_merge() -> bool {
+    var a = mk_kll(200, 6)
+    var c = mk_kll(200, 7)
+    for i in 0..100000 {
+        let x = dolomite::kll_add(&mut a, (i * 2) as f64)
+        let y = dolomite::kll_add(&mut c, (i * 2 + 1) as f64)
+    }
+    let ok = dolomite::kll_merge(&mut a, &c)
+    let med = dolomite::kll_quantile(&a, 0.5)
+    return ok && dolomite::kll_len(&a) == 200000 && feq(med, 100000.0, 4000.0) && dolomite::kll_max(&a) == 199999.0 && dolomite::kll_min(&a) == 0.0
+}
+
+fn test_kll_merge_many_small() -> bool {
+    var total = mk_kll(100, 8)
+    for part in 0..50 {
+        var s = mk_kll(100, part as i64)
+        for i in 0..2000 {
+            let x = dolomite::kll_add(&mut s, (part * 2000 + i) as f64)
+        }
+        let ok = dolomite::kll_merge(&mut total, &s)
+    }
+    let r = dolomite::kll_rank(&total, 49999.0)
+    return dolomite::kll_len(&total) == 100000 && feq(r, 0.5, 0.05) && dolomite::kll_retained(&total) < 400
+}
+
+fn test_kll_merge_incompatible() -> bool {
+    var a = mk_kll(200, 6)
+    let c = mk_kll(100, 7)
+    return !dolomite::kll_merge(&mut a, &c)
+}
+
+fn test_kll_merge_into_empty() -> bool {
+    var a = mk_kll(64, 6)
+    var c = mk_kll(64, 7)
+    for i in 0..10 {
+        let x = dolomite::kll_add(&mut c, (i + 5) as f64)
+    }
+    let ok = dolomite::kll_merge(&mut a, &c)
+    return ok && dolomite::kll_min(&a) == 5.0 && dolomite::kll_max(&a) == 14.0 && dolomite::kll_len(&a) == 10
+}
+
+fn test_kll_round_trip() -> bool {
+    var a = mk_kll(64, 9)
+    for i in 0..30000 {
+        let x = dolomite::kll_add(&mut a, ((i * 31) % 1000) as f64 - 0.5)
+    }
+    let e = dolomite::kll_to_bytes(&a)
+    match dolomite::kll_from_bytes(&e) {
+        Ok(c0) => {
+            var c = c0
+            if dolomite::kll_quantile(&c, 0.3) != dolomite::kll_quantile(&a, 0.3) || dolomite::kll_len(&c) != 30000 {
+                return false
+            }
+            // Same state, same random stream: they keep agreeing.
+            for i in 0..10000 {
+                let x = dolomite::kll_add(&mut a, (i % 77) as f64)
+                let y = dolomite::kll_add(&mut c, (i % 77) as f64)
+            }
+            let e2 = dolomite::kll_to_bytes(&a)
+            let e3 = dolomite::kll_to_bytes(&c)
+            return std::bytes_eq(&e2, &e3)
+        }
+        Err(x) => { return false }
+    }
+}
+
+fn test_kll_negative_zero_and_infinities() -> bool {
+    var s = mk_kll(16, 9)
+    let zero = 0.0
+    let x1 = dolomite::kll_add(&mut s, -1.0 / zero)
+    let x2 = dolomite::kll_add(&mut s, 1.0 / zero)
+    let x3 = dolomite::kll_add(&mut s, -0.0)
+    let e = dolomite::kll_to_bytes(&s)
+    match dolomite::kll_from_bytes(&e) {
+        Ok(c) => { return dolomite::kll_min(&c) < -1.0e308 && dolomite::kll_max(&c) > 1.0e308 && dolomite::kll_quantile(&c, 0.5) == 0.0 }
+        Err(x) => { return false }
+    }
+}
+
+fn test_kll_decode_rejects_weight_mismatch() -> bool {
+    var a = mk_kll(16, 9)
+    for i in 0..5 {
+        let x = dolomite::kll_add(&mut a, i as f64)
+    }
+    var e = dolomite::kll_to_bytes(&a)
+    // n is at 4 + 4 = 8.
+    put_at(&mut e, 8, 6)
+    fix_checksum(&mut e)
+    return code(dolomite::kll_from_bytes(&e)) == 8
+}
+
+fn test_kll_decode_rejects_value_outside_range() -> bool {
+    var a = mk_kll(16, 9)
+    for i in 0..5 {
+        let x = dolomite::kll_add(&mut a, i as f64)
+    }
+    var e = dolomite::kll_to_bytes(&a)
+    // max is at 24; set it to 1.0 (bits 4607182418800017408) below 4.
+    put_at(&mut e, 24, 4607182418800017408)
+    fix_checksum(&mut e)
+    return code(dolomite::kll_from_bytes(&e)) == 8
+}
+
+// ---------------------------------------------------------------------------
+// Reservoir sampling
+// ---------------------------------------------------------------------------
+
+fn test_reservoir_fills_in_order() -> bool {
+    var r = mk_res(5, 1)
+    for i in 0..5 {
+        if dolomite::reservoir_slot(&mut r) != i {
+            return false
+        }
+    }
+    return dolomite::reservoir_seen(&r) == 5
+}
+
+fn test_reservoir_keeps_k() -> bool {
+    var r = mk_res(10, 1)
+    for i in 0..100000 {
+        let x = dolomite::reservoir_offer_i64(&mut r, i as i64)
+    }
+    var distinct = true
+    for i in 0..10 {
+        for j in 0..i {
+            if dolomite::reservoir_item_i64(&r, i) == dolomite::reservoir_item_i64(&r, j) {
+                distinct = false
+            }
+        }
+    }
+    return dolomite::reservoir_len(&r) == 10 && dolomite::reservoir_seen(&r) == 100000 && distinct
+}
+
+fn test_reservoir_short_stream() -> bool {
+    var r = mk_res(10, 1)
+    for i in 0..4 {
+        let x = dolomite::reservoir_offer_i64(&mut r, (i * 100) as i64)
+    }
+    return dolomite::reservoir_len(&r) == 4 && dolomite::reservoir_item_i64(&r, 3) == 300 && dolomite::reservoir_item_i64(&r, 9) == 0
+}
+
+fn test_reservoir_skips_most_items() -> bool {
+    // Algorithm L draws skips: with k = 10 and a million items only about
+    // k (1 + ln(n / k)) = 125 items are taken.
+    var r = mk_res(10, 2)
+    var taken = 0
+    for i in 0..1000000 {
+        if dolomite::reservoir_slot(&mut r) >= 0 {
+            taken += 1
+        }
+    }
+    return taken > 60 && taken < 250
+}
+
+fn test_reservoir_uniform() -> bool {
+    // 200 items, k = 10, 3000 runs: each item is sampled 150 times on
+    // average. Chi-square over 199 degrees of freedom: mean 199, sd 20.
+    var hits: [i64] = seq_new()
+    for i in 0..200 {
+        push(hits, 0)
+    }
+    for run in 0..3000 {
+        var r = mk_res(10, (run * 7 + 1) as i64)
+        for i in 0..200 {
+            let x = dolomite::reservoir_offer_i64(&mut r, i as i64)
+        }
+        for s in 0..10 {
+            let v = dolomite::reservoir_item_i64(&r, s)
+            hits[v] = hits[v] + 1
+        }
+    }
+    var chi = 0.0
+    for h in hits {
+        let d = (h as f64) - 150.0
+        chi = chi + d * d / 150.0
+    }
+    return chi < 290.0
+}
+
+fn test_reservoir_uniform_long_stream() -> bool {
+    // Late items must be as likely as early ones: compare the first and
+    // last tenth of a 10000-item stream over many runs.
+    var early = 0
+    var late = 0
+    for run in 0..400 {
+        var r = mk_res(20, (run + 1000) as i64)
+        for i in 0..10000 {
+            let x = dolomite::reservoir_offer_i64(&mut r, i as i64)
+        }
+        for s in 0..20 {
+            let v = dolomite::reservoir_item_i64(&r, s)
+            if v < 1000 {
+                early += 1
+            }
+            if v >= 9000 {
+                late += 1
+            }
+        }
+    }
+    // Each expects 800 (sd about 27).
+    return early > 680 && early < 920 && late > 680 && late < 920
+}
+
+fn test_reservoir_bytes_items() -> bool {
+    var r = mk_res(2, 1)
+    let a = b("first")
+    let c = b("second")
+    let x = dolomite::reservoir_offer(&mut r, &a)
+    let y = dolomite::reservoir_offer(&mut r, &c)
+    let s0 = &r.items[0]
+    let s1 = &r.items[1]
+    return x && y && std::bytes_eq(s0, &a) && std::bytes_eq(s1, &c) && dolomite::reservoir_memory_bytes(&r) == 43
+}
+
+fn test_reservoir_invalid() -> bool {
+    return code(dolomite::reservoir_new(0, 1)) == 1 && code(dolomite::reservoir_new(16777217, 1)) == 1
+}
+
+fn test_reservoir_round_trip_continues() -> bool {
+    var a = mk_res(7, 3)
+    for i in 0..5000 {
+        let x = dolomite::reservoir_offer_i64(&mut a, i as i64)
+    }
+    let e = dolomite::reservoir_to_bytes(&a)
+    match dolomite::reservoir_from_bytes(&e) {
+        Ok(c0) => {
+            var c = c0
+            for i in 5000..20000 {
+                let x = dolomite::reservoir_offer_i64(&mut a, i as i64)
+                let y = dolomite::reservoir_offer_i64(&mut c, i as i64)
+            }
+            let e1 = dolomite::reservoir_to_bytes(&a)
+            let e2 = dolomite::reservoir_to_bytes(&c)
+            return std::bytes_eq(&e1, &e2)
+        }
+        Err(x) => { return false }
+    }
+}
+
+fn test_reservoir_decode_rejects_too_many_items() -> bool {
+    var a = mk_res(2, 3)
+    let x = dolomite::reservoir_offer_i64(&mut a, 1)
+    var e = dolomite::reservoir_to_bytes(&a)
+    // k is at 4; make it 0.
+    e[4] = 0
+    fix_checksum(&mut e)
+    return code(dolomite::reservoir_from_bytes(&e)) == 8
+}
+
+// ---------------------------------------------------------------------------
+// Weighted reservoir sampling
+// ---------------------------------------------------------------------------
+
+fn test_wreservoir_proportional_k1() -> bool {
+    // k = 1: item i is chosen with probability w_i / sum(w).
+    var hits: [i64] = seq_new()
+    for i in 0..5 {
+        push(hits, 0)
+    }
+    for run in 0..15000 {
+        var r = mk_wres(1, (run + 1) as i64)
+        for i in 0..5 {
+            let x = dolomite::wreservoir_offer_i64(&mut r, i as i64, (i + 1) as f64)
+        }
+        let v = dolomite::wreservoir_item_i64(&r, 0)
+        hits[v] = hits[v] + 1
+    }
+    for i in 0..5 {
+        let want = 1000.0 * ((i + 1) as f64)
+        let sd = std::sqrt(15000.0 * (want / 15000.0) * (1.0 - want / 15000.0))
+        if std::fabs((hits[i] as f64) - want) > 5.0 * sd {
+            return false
+        }
+    }
+    return true
+}
+
+fn test_wreservoir_heavy_item_kept() -> bool {
+    var kept = 0
+    for run in 0..200 {
+        var r = mk_wres(3, (run + 1) as i64)
+        for i in 0..1000 {
+            var w = 1.0
+            if i == 500 {
+                w = 100000.0
+            }
+            let x = dolomite::wreservoir_offer_i64(&mut r, i as i64, w)
+        }
+        for s in 0..3 {
+            if dolomite::wreservoir_item_i64(&r, s) == 500 {
+                kept += 1
+            }
+        }
+    }
+    return kept >= 195
+}
+
+fn test_wreservoir_equal_weights_uniform() -> bool {
+    // With equal weights it is a uniform sample: compare halves.
+    var first = 0
+    var second = 0
+    for run in 0..300 {
+        var r = mk_wres(10, (run + 77) as i64)
+        for i in 0..2000 {
+            let x = dolomite::wreservoir_offer_i64(&mut r, i as i64, 2.5)
+        }
+        for s in 0..10 {
+            if dolomite::wreservoir_item_i64(&r, s) < 1000 {
+                first += 1
+            } else {
+                second += 1
+            }
+        }
+    }
+    // 1500 each, sd about 39.
+    return first > 1300 && second > 1300
+}
+
+fn test_wreservoir_bad_weights_dropped() -> bool {
+    var r = mk_wres(3, 1)
+    let zero = 0.0
+    let a = dolomite::wreservoir_slot(&mut r, 0.0)
+    let c = dolomite::wreservoir_slot(&mut r, -1.0)
+    let d = dolomite::wreservoir_slot(&mut r, zero / zero)
+    let e = dolomite::wreservoir_slot(&mut r, 1.0 / zero)
+    return a == -1 && c == -1 && d == -1 && e == -1 && dolomite::wreservoir_seen(&r) == 0
+}
+
+fn test_wreservoir_counts_and_total() -> bool {
+    var r = mk_wres(4, 1)
+    for i in 0..100 {
+        let x = dolomite::wreservoir_offer_i64(&mut r, i as i64, 0.5)
+    }
+    return dolomite::wreservoir_seen(&r) == 100 && dolomite::wreservoir_total_weight(&r) == 50.0 && dolomite::wreservoir_len(&r) == 4
+}
+
+fn test_wreservoir_extreme_weights() -> bool {
+    var r = mk_wres(2, 1)
+    let x = dolomite::wreservoir_offer_i64(&mut r, 1, 1.0e-300)
+    let y = dolomite::wreservoir_offer_i64(&mut r, 2, 1.0e-300)
+    for i in 0..1000 {
+        let z = dolomite::wreservoir_offer_i64(&mut r, (i + 10) as i64, 1.0e300)
+    }
+    let a = dolomite::wreservoir_item_i64(&r, 0)
+    let c = dolomite::wreservoir_item_i64(&r, 1)
+    return a >= 10 && c >= 10
+}
+
+fn test_wreservoir_slot_api() -> bool {
+    var r = mk_wres(3, 1)
+    var mine: [str] = seq_new()
+    for i in 0..3 {
+        let s = dolomite::wreservoir_slot(&mut r, 1.0)
+        if s != i {
+            return false
+        }
+        push(mine, "x")
+    }
+    var replaced = 0
+    for i in 0..100 {
+        let s = dolomite::wreservoir_slot(&mut r, 1.0)
+        if s >= 0 {
+            mine[s] = "y"
+            replaced += 1
+        }
+    }
+    return replaced > 0 && len(mine) == 3
+}
+
+fn test_wreservoir_round_trip_continues() -> bool {
+    var a = mk_wres(5, 3)
+    for i in 0..2000 {
+        let x = dolomite::wreservoir_offer_i64(&mut a, i as i64, ((i % 7) + 1) as f64)
+    }
+    let e = dolomite::wreservoir_to_bytes(&a)
+    match dolomite::wreservoir_from_bytes(&e) {
+        Ok(c0) => {
+            var c = c0
+            for i in 2000..6000 {
+                let x = dolomite::wreservoir_offer_i64(&mut a, i as i64, ((i % 5) + 1) as f64)
+                let y = dolomite::wreservoir_offer_i64(&mut c, i as i64, ((i % 5) + 1) as f64)
+            }
+            for s in 0..5 {
+                if dolomite::wreservoir_item_i64(&a, s) != dolomite::wreservoir_item_i64(&c, s) {
+                    return false
+                }
+            }
+            return dolomite::wreservoir_memory_bytes(&c) > 0
+        }
+        Err(x) => { return false }
+    }
+}
+
+fn test_wreservoir_decode_rejects_positive_key() -> bool {
+    var a = mk_wres(2, 3)
+    let x = dolomite::wreservoir_offer_i64(&mut a, 1, 1.0)
+    var e = dolomite::wreservoir_to_bytes(&a)
+    // keys start at 4 + 4 + 8 + 8 + 8 + 8 + 4 = 44; 1.0 is not a logarithm
+    // of a number below 1.
+    put_at(&mut e, 44, 4607182418800017408)
+    fix_checksum(&mut e)
+    return code(dolomite::wreservoir_from_bytes(&e)) == 8
+}
+
+fn test_wreservoir_invalid() -> bool {
+    return code(dolomite::wreservoir_new(0, 1)) == 1
+}
+
+// ---------------------------------------------------------------------------
+// Jump hash, rendezvous, ring
+// ---------------------------------------------------------------------------
+
+fn jump_row(key: i64, want: &[i32]) -> bool {
+    var nb: [i32] = seq_new()
+    push(nb, 1)
+    push(nb, 2)
+    push(nb, 3)
+    push(nb, 10)
+    push(nb, 100)
+    push(nb, 1000)
+    push(nb, 65536)
+    push(nb, 2147483647)
+    for i in 0..8 {
+        if dolomite::jump_hash(key, nb[i]) != want[i] {
+            return false
+        }
+    }
+    return true
+}
+
+fn test_jump_hash_reference_small_keys() -> bool {
+    let k1 = [0, 0, 0, 6, 55, 549, 21134, 262355607]
+    let k2 = [0, 0, 0, 6, 62, 338, 3927, 736532115]
+    let k3 = [0, 0, 2, 8, 8, 961, 59579, 1315363102]
+    let k10 = [0, 1, 2, 7, 73, 751, 32509, 2129077723]
+    var a: [i32] = seq_new()
+    var c: [i32] = seq_new()
+    var d: [i32] = seq_new()
+    var e: [i32] = seq_new()
+    for i in 0..8 {
+        push(a, k1[i])
+        push(c, k2[i])
+        push(d, k3[i])
+        push(e, k10[i])
+    }
+    return jump_row(1, &a) && jump_row(2, &c) && jump_row(3, &d) && jump_row(10, &e)
+}
+
+fn test_jump_hash_reference_large_keys() -> bool {
+    let k100 = [0, 1, 1, 4, 69, 169, 2298, 246492316]
+    let k1000 = [0, 0, 0, 9, 93, 93, 31613, 1776023937]
+    let kbig = [0, 0, 0, 7, 34, 294, 42483, 1234790967]
+    let kdead = [0, 1, 2, 5, 87, 285, 64244, 1452406526]
+    let kneg = [0, 1, 2, 9, 92, 313, 18311, 699554662]
+    let kmin = [0, 1, 1, 5, 84, 453, 53854, 1119800965]
+    var a: [i32] = seq_new()
+    var c: [i32] = seq_new()
+    var d: [i32] = seq_new()
+    var e: [i32] = seq_new()
+    var f: [i32] = seq_new()
+    var g: [i32] = seq_new()
+    for i in 0..8 {
+        push(a, k100[i])
+        push(c, k1000[i])
+        push(d, kbig[i])
+        push(e, kdead[i])
+        push(f, kneg[i])
+        push(g, kmin[i])
+    }
+    let mn: i64 = -9223372036854775807 - 1
+    return jump_row(100, &a) && jump_row(1000, &c) && jump_row(123456789, &d) && jump_row(3735928559, &e) && jump_row(-1, &f) && jump_row(mn, &g)
+}
+
+fn test_jump_hash_zero_key_and_bad_buckets() -> bool {
+    return dolomite::jump_hash(0, 1000) == 0 && dolomite::jump_hash(5, 0) == -1 && dolomite::jump_hash(5, -3) == -1 && dolomite::jump_hash(12345, 1) == 0
+}
+
+fn test_jump_hash_moves_only_to_new_bucket() -> bool {
+    var r = Rng { s: 40 }
+    for i in 0..20000 {
+        let key = rnext(&mut r)
+        let n = 1 + (rbelow(&mut r, 300) as i32)
+        let a = dolomite::jump_hash(key, n)
+        let c = dolomite::jump_hash(key, n + 1)
+        if a != c && c != n {
+            return false
+        }
+    }
+    return true
+}
+
+fn test_jump_hash_balanced() -> bool {
+    var counts: [i64] = seq_new()
+    for i in 0..10 {
+        push(counts, 0)
+    }
+    var r = Rng { s: 41 }
+    for i in 0..100000 {
+        let bk = dolomite::jump_hash(rnext(&mut r), 10)
+        counts[bk] = counts[bk] + 1
+    }
+    for c in counts {
+        if c < 9600 || c > 10400 {
+            return false
+        }
+    }
+    return true
+}
+
+fn test_jump_hash_bytes() -> bool {
+    let k = b("user:42")
+    let a = dolomite::jump_hash_bytes(&k, 16, 0)
+    return a >= 0 && a < 16 && a == dolomite::jump_hash(dolomite::hash_bytes(&k, 0), 16)
+}
+
+fn node_names(n: i32) -> [bytes] {
+    var out: [bytes] = seq_new()
+    for i in 0..n {
+        var name = b("node-")
+        std::append_i64_decimal(&mut name, i as i64)
+        push(out, name)
+    }
+    return out
+}
+
+fn test_rendezvous_balanced() -> bool {
+    let nodes = node_names(8)
+    var counts: [i64] = seq_new()
+    for i in 0..8 {
+        push(counts, 0)
+    }
+    for i in 0..40000 {
+        var key = b("key")
+        std::append_i64_decimal(&mut key, i as i64)
+        let n = dolomite::rendezvous_pick(&nodes, &key, 0)
+        counts[n] = counts[n] + 1
+    }
+    for c in counts {
+        if c < 4600 || c > 5400 {
+            return false
+        }
+    }
+    return true
+}
+
+fn test_rendezvous_removal_moves_only_its_keys() -> bool {
+    let all = node_names(6)
+    var fewer: [bytes] = seq_new()
+    for i in 0..6 {
+        if i != 3 {
+            push(fewer, std::clone_bytes(&all[i]))
+        }
+    }
+    for i in 0..5000 {
+        var key = b("k")
+        std::append_i64_decimal(&mut key, i as i64)
+        let a = dolomite::rendezvous_pick(&all, &key, 9)
+        let c = dolomite::rendezvous_pick(&fewer, &key, 9)
+        let name_a = &all[a]
+        let name_c = &fewer[c]
+        if a != 3 && !std::bytes_eq(name_a, name_c) {
+            return false
+        }
+    }
+    return true
+}
+
+fn test_rendezvous_empty() -> bool {
+    let none: [bytes] = seq_new()
+    let k = b("x")
+    let r = dolomite::rendezvous_rank(&none, &k, 0, 3)
+    return dolomite::rendezvous_pick(&none, &k, 0) == -1 && len(r) == 0
+}
+
+fn test_rendezvous_rank_starts_with_pick() -> bool {
+    let nodes = node_names(10)
+    for i in 0..500 {
+        var key = b("q")
+        std::append_i64_decimal(&mut key, i as i64)
+        let r = dolomite::rendezvous_rank(&nodes, &key, 2, 3)
+        if len(r) != 3 || r[0] != dolomite::rendezvous_pick(&nodes, &key, 2) || r[0] == r[1] || r[1] == r[2] || r[0] == r[2] {
+            return false
+        }
+    }
+    let k = b("x")
+    let every = dolomite::rendezvous_rank(&nodes, &k, 2, 50)
+    return len(every) == 10
+}
+
+fn test_rendezvous_weighted() -> bool {
+    let nodes = node_names(3)
+    var weights: [f64] = seq_new()
+    push(weights, 1.0)
+    push(weights, 2.0)
+    push(weights, 0.0)
+    var counts: [i64] = seq_new()
+    for i in 0..3 {
+        push(counts, 0)
+    }
+    for i in 0..30000 {
+        var key = b("w")
+        std::append_i64_decimal(&mut key, i as i64)
+        let n = dolomite::rendezvous_pick_weighted(&nodes, &weights, &key, 0)
+        counts[n] = counts[n] + 1
+    }
+    // 1 : 2 split, the zero-weight node never.
+    return counts[2] == 0 && counts[0] > 9500 && counts[0] < 10500 && counts[1] > 19500
+}
+
+fn test_rendezvous_weighted_mismatch() -> bool {
+    let nodes = node_names(3)
+    var weights: [f64] = seq_new()
+    push(weights, 1.0)
+    let k = b("x")
+    return dolomite::rendezvous_pick_weighted(&nodes, &weights, &k, 0) == -1
+}
+
+fn ring_with(n: i32, v: i32) -> HashRing {
+    var r = mk_ring(v, 5)
+    let names = node_names(n)
+    for i in 0..n {
+        let id = dolomite::ring_add(&mut r, &names[i])
+    }
+    return r
+}
+
+fn test_ring_empty_lookup() -> bool {
+    let r = mk_ring(10, 0)
+    let k = b("x")
+    return dolomite::ring_lookup(&r, &k) == -1 && dolomite::ring_len(&r) == 0
+}
+
+fn test_ring_add_ids() -> bool {
+    var r = mk_ring(10, 0)
+    let a = b("a")
+    let c = b("c")
+    let i1 = dolomite::ring_add(&mut r, &a)
+    let i2 = dolomite::ring_add(&mut r, &c)
+    let again = dolomite::ring_add(&mut r, &a)
+    return i1 == 0 && i2 == 1 && again == -1 && len(r.points) == 20 && dolomite::ring_node_id(&r, &c) == 1
+}
+
+fn test_ring_points_sorted() -> bool {
+    let r = ring_with(5, 50)
+    for i in 1..len(r.points) {
+        if r.points[i] < r.points[i - 1] {
+            return false
+        }
+    }
+    return len(r.points) == 250
+}
+
+fn test_ring_balance() -> bool {
+    let r = ring_with(10, 200)
+    var counts: [i64] = seq_new()
+    for i in 0..10 {
+        push(counts, 0)
+    }
+    for i in 0..50000 {
+        let n = dolomite::ring_lookup_i64(&r, i as i64)
+        counts[n] = counts[n] + 1
+    }
+    // 200 virtual nodes: spread about 1 / sqrt(200) = 7%.
+    for c in counts {
+        if c < 3500 || c > 6500 {
+            return false
+        }
+    }
+    return true
+}
+
+fn test_ring_remove_moves_only_its_keys() -> bool {
+    var r = ring_with(6, 100)
+    var before: [i32] = seq_new()
+    for i in 0..5000 {
+        push(before, dolomite::ring_lookup_i64(&r, i as i64))
+    }
+    let victim = b("node-2")
+    if !dolomite::ring_remove(&mut r, &victim) {
+        return false
+    }
+    for i in 0..5000 {
+        let now = dolomite::ring_lookup_i64(&r, i as i64)
+        if now == 2 {
+            return false
+        }
+        if before[i] != 2 && now != before[i] {
+            return false
+        }
+    }
+    return dolomite::ring_len(&r) == 5 && !dolomite::ring_remove(&mut r, &victim)
+}
+
+fn test_ring_add_moves_only_to_new_node() -> bool {
+    var r = ring_with(6, 100)
+    var before: [i32] = seq_new()
+    for i in 0..5000 {
+        push(before, dolomite::ring_lookup_i64(&r, i as i64))
+    }
+    let fresh = b("node-new")
+    let id = dolomite::ring_add(&mut r, &fresh)
+    var moved = 0
+    for i in 0..5000 {
+        let now = dolomite::ring_lookup_i64(&r, i as i64)
+        if now != before[i] {
+            if now != id {
+                return false
+            }
+            moved += 1
+        }
+    }
+    // About 1 / 7 of the keys.
+    return moved > 400 && moved < 1100
+}
+
+fn test_ring_readd_restores() -> bool {
+    var r = ring_with(4, 50)
+    var before: [i32] = seq_new()
+    for i in 0..2000 {
+        push(before, dolomite::ring_lookup_i64(&r, i as i64))
+    }
+    let n = b("node-1")
+    let x = dolomite::ring_remove(&mut r, &n)
+    let id = dolomite::ring_add(&mut r, &n)
+    for i in 0..2000 {
+        if dolomite::ring_lookup_i64(&r, i as i64) != before[i] {
+            return false
+        }
+    }
+    return x && id == 1
+}
+
+fn test_ring_lookup_wraps() -> bool {
+    let r = ring_with(3, 4)
+    let mn: i64 = -9223372036854775807 - 1
+    let n = len(r.points)
+    // A hash exactly at a point belongs to that point's node; one just past
+    // the last point wraps round to the first.
+    let at = r.points[5] ^ mn
+    let last = r.points[n - 1] ^ mn
+    return dolomite::ring_lookup_hash(&r, at) == r.owners[5] && dolomite::ring_lookup_hash(&r, last + 1) == r.owners[0] && dolomite::ring_lookup_hash(&r, (r.points[0] ^ mn) - 1) == r.owners[0]
+}
+
+fn test_ring_invalid() -> bool {
+    return code(dolomite::ring_new(0, 0)) == 1 && code(dolomite::ring_new(65537, 0)) == 1
+}
+
+fn test_ring_round_trip() -> bool {
+    var r = ring_with(5, 40)
+    let gone = b("node-3")
+    let x = dolomite::ring_remove(&mut r, &gone)
+    let e = dolomite::ring_to_bytes(&r)
+    match dolomite::ring_from_bytes(&e) {
+        Ok(c) => {
+            for i in 0..3000 {
+                if dolomite::ring_lookup_i64(&c, i as i64) != dolomite::ring_lookup_i64(&r, i as i64) {
+                    return false
+                }
+            }
+            return dolomite::ring_len(&c) == 4 && dolomite::ring_memory_bytes(&c) == dolomite::ring_memory_bytes(&r)
+        }
+        Err(y) => { return false }
+    }
+}
+
+fn test_ring_decode_rejects_duplicate_names() -> bool {
+    var r = mk_ring(2, 5)
+    let a = b("aa")
+    let c = b("ab")
+    let x = dolomite::ring_add(&mut r, &a)
+    let y = dolomite::ring_add(&mut r, &c)
+    var e = dolomite::ring_to_bytes(&r)
+    // names at 4 + 4 + 8 + 4 = 20: "aa" at 24, then alive, then "ab" at 31.
+    e[32] = 'a'
+    fix_checksum(&mut e)
+    return code(dolomite::ring_from_bytes(&e)) == 8
+}
+
+// ---------------------------------------------------------------------------
+// Rate limiting
+// ---------------------------------------------------------------------------
+
+fn dec(d: Decision, allowed: bool, remaining: i64, retry: i64) -> bool {
+    return d.allowed == allowed && d.remaining == remaining && d.retry_after == retry
+}
+
+fn test_token_bucket_burst_then_refill() -> bool {
+    // 5 tokens, 1 token per 10 time units.
+    var t = mk_tb(5, 1, 10, 0)
+    for i in 0..5 {
+        let d = dolomite::token_bucket_take(&mut t, 1, 0)
+        if !dec(d, true, (4 - i) as i64, 0) {
+            return false
+        }
+    }
+    let no = dolomite::token_bucket_take(&mut t, 1, 0)
+    let later = dolomite::token_bucket_take(&mut t, 1, 7)
+    let yes = dolomite::token_bucket_take(&mut t, 1, 10)
+    return dec(no, false, 0, 10) && dec(later, false, 0, 3) && dec(yes, true, 0, 0)
+}
+
+fn test_token_bucket_partial_refill_exact() -> bool {
+    // 3 tokens per 7 time units: exact integer accounting.
+    var t = mk_tb(10, 3, 7, 0)
+    let a = dolomite::token_bucket_take(&mut t, 10, 0)
+    // After 7 units, 3 tokens; after 9, 3 + 6/7.
+    let c = dolomite::token_bucket_take(&mut t, 4, 9)
+    let d = dolomite::token_bucket_take(&mut t, 3, 9)
+    return a.allowed && dec(c, false, 3, 1) && dec(d, true, 0, 0)
+}
+
+fn test_token_bucket_caps_at_capacity() -> bool {
+    var t = mk_tb(5, 1, 1, 0)
+    let a = dolomite::token_bucket_take(&mut t, 5, 0)
+    let avail = dolomite::token_bucket_available(&t, 1000000)
+    return a.allowed && avail == 5
+}
+
+fn test_token_bucket_too_large() -> bool {
+    var t = mk_tb(5, 1, 1, 0)
+    let a = dolomite::token_bucket_take(&mut t, 6, 0)
+    let c = dolomite::token_bucket_take(&mut t, -1, 0)
+    return dec(a, false, 5, -1) && dec(c, false, 5, -1)
+}
+
+fn test_token_bucket_zero_request() -> bool {
+    var t = mk_tb(5, 1, 1, 0)
+    let a = dolomite::token_bucket_take(&mut t, 5, 0)
+    let c = dolomite::token_bucket_take(&mut t, 0, 0)
+    return dec(c, true, 0, 0)
+}
+
+fn test_token_bucket_clock_back() -> bool {
+    var t = mk_tb(2, 1, 10, 100)
+    let a = dolomite::token_bucket_take(&mut t, 2, 100)
+    // Time goes backwards: no tokens appear, and later refills count from 100.
+    let c = dolomite::token_bucket_take(&mut t, 1, 50)
+    let d = dolomite::token_bucket_take(&mut t, 1, 110)
+    return a.allowed && !c.allowed && d.allowed
+}
+
+fn test_token_bucket_huge_gap() -> bool {
+    var t = mk_tb(1000, 7, 3, -4611686018427387904)
+    let a = dolomite::token_bucket_take(&mut t, 1000, -4611686018427387904)
+    let c = dolomite::token_bucket_take(&mut t, 1000, 4611686018427387904)
+    return a.allowed && c.allowed
+}
+
+fn test_token_bucket_invalid() -> bool {
+    return code(dolomite::token_bucket_new(0, 1, 1, 0)) == 1 && code(dolomite::token_bucket_new(1, 0, 1, 0)) == 1 && code(dolomite::token_bucket_new(1, 1, 0, 0)) == 1 && code(dolomite::token_bucket_new(4611686018427387904, 1, 2, 0)) == 1
+}
+
+fn test_token_bucket_long_run_rate() -> bool {
+    // Requests every time unit for 10000 units: about rate / period * 10000
+    // plus the initial burst are allowed.
+    var t = mk_tb(20, 3, 100, 0)
+    var ok = 0
+    for i in 0..10000 {
+        let d = dolomite::token_bucket_take(&mut t, 1, i as i64)
+        if d.allowed {
+            ok += 1
+        }
+    }
+    return ok == 20 + 299
+}
+
+fn test_token_bucket_round_trip() -> bool {
+    var t = mk_tb(9, 2, 5, 0)
+    let a = dolomite::token_bucket_take(&mut t, 4, 3)
+    let e = dolomite::token_bucket_to_bytes(&t)
+    match dolomite::token_bucket_from_bytes(&e) {
+        Ok(u0) => {
+            var u = u0
+            let x = dolomite::token_bucket_take(&mut t, 7, 20)
+            let y = dolomite::token_bucket_take(&mut u, 7, 20)
+            return x.allowed == y.allowed && x.remaining == y.remaining
+        }
+        Err(z) => { return false }
+    }
+}
+
+fn test_token_bucket_decode_rejects_overfull() -> bool {
+    let t = mk_tb(9, 2, 5, 0)
+    var e = dolomite::token_bucket_to_bytes(&t)
+    // level is at 4 + 24 = 28; capacity * period = 45.
+    put_at(&mut e, 28, 46)
+    fix_checksum(&mut e)
+    return code(dolomite::token_bucket_from_bytes(&e)) == 8
+}
+
+fn test_gcra_burst_then_spacing() -> bool {
+    var g = mk_gcra(10, 3)
+    let a = dolomite::gcra_take(&mut g, 1, 0)
+    let c = dolomite::gcra_take(&mut g, 1, 0)
+    let d = dolomite::gcra_take(&mut g, 1, 0)
+    let e = dolomite::gcra_take(&mut g, 1, 0)
+    let f = dolomite::gcra_take(&mut g, 1, 10)
+    return dec(a, true, 2, 0) && dec(c, true, 1, 0) && dec(d, true, 0, 0) && dec(e, false, 0, 10) && dec(f, true, 0, 0)
+}
+
+fn test_gcra_retry_after_is_exact() -> bool {
+    var g = mk_gcra(7, 2)
+    let a = dolomite::gcra_take(&mut g, 2, 100)
+    let c = dolomite::gcra_take(&mut g, 1, 101)
+    let d = dolomite::gcra_take(&mut g, 1, 101 + c.retry_after - 1)
+    let e = dolomite::gcra_take(&mut g, 1, 101 + c.retry_after)
+    return a.allowed && !c.allowed && c.retry_after == 6 && !d.allowed && e.allowed
+}
+
+fn test_gcra_too_large() -> bool {
+    var g = mk_gcra(7, 2)
+    let a = dolomite::gcra_take(&mut g, 3, 0)
+    return dec(a, false, 2, -1)
+}
+
+fn test_gcra_matches_token_bucket() -> bool {
+    // Identical decisions, remaining counts and waits, for requests of 0 to
+    // burst + 1 cells at random times, including a clock that steps back.
+    var r = Rng { s: 50 }
+    for trial in 0..40 {
+        let interval = 1 + rbelow(&mut r, 50)
+        let burst = 1 + rbelow(&mut r, 10)
+        var g = mk_gcra(interval, burst)
+        var now: i64 = rbelow(&mut r, 1000) - 500
+        var t = mk_tb(burst, 1, interval, now)
+        for step in 0..2000 {
+            if rbelow(&mut r, 20) == 0 {
+                now = now - rbelow(&mut r, interval * 3)
+            } else {
+                now = now + rbelow(&mut r, interval * 2)
+            }
+            var n: i64 = 1
+            if trial % 2 == 1 {
+                n = rbelow(&mut r, burst + 2)
+            }
+            let a = dolomite::gcra_take(&mut g, n, now)
+            let c = dolomite::token_bucket_take(&mut t, n, now)
+            if a.allowed != c.allowed || a.retry_after != c.retry_after || a.remaining != c.remaining {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+fn test_gcra_invalid() -> bool {
+    return code(dolomite::gcra_new(0, 1)) == 1 && code(dolomite::gcra_new(1, 0)) == 1 && code(dolomite::gcra_new(2, 2305843009213693952)) == 1
+}
+
+fn test_gcra_round_trip() -> bool {
+    var g = mk_gcra(10, 4)
+    let a = dolomite::gcra_take(&mut g, 3, 50)
+    let e = dolomite::gcra_to_bytes(&g)
+    match dolomite::gcra_from_bytes(&e) {
+        Ok(h0) => {
+            var h = h0
+            let x = dolomite::gcra_take(&mut g, 2, 55)
+            let y = dolomite::gcra_take(&mut h, 2, 55)
+            return x.allowed == y.allowed && x.retry_after == y.retry_after && x.retry_after == 5
+        }
+        Err(z) => { return false }
+    }
+}
+
+fn test_sliding_log_exact_window() -> bool {
+    var s = mk_slog(3, 100)
+    let a = dolomite::sliding_log_take(&mut s, 1, 0)
+    let c = dolomite::sliding_log_take(&mut s, 1, 10)
+    let d = dolomite::sliding_log_take(&mut s, 1, 20)
+    let e = dolomite::sliding_log_take(&mut s, 1, 30)
+    let f = dolomite::sliding_log_take(&mut s, 1, 99)
+    let g = dolomite::sliding_log_take(&mut s, 1, 100)
+    let h = dolomite::sliding_log_take(&mut s, 1, 100)
+    return dec(a, true, 2, 0) && dec(c, true, 1, 0) && dec(d, true, 0, 0) && dec(e, false, 0, 70) && dec(f, false, 0, 1) && dec(g, true, 0, 0) && dec(h, false, 0, 10)
+}
+
+fn test_sliding_log_multi_request() -> bool {
+    var s = mk_slog(5, 10)
+    let a = dolomite::sliding_log_take(&mut s, 3, 0)
+    let c = dolomite::sliding_log_take(&mut s, 1, 4)
+    let d = dolomite::sliding_log_take(&mut s, 3, 5)
+    // Needs 2 slots: the second-oldest stamp (0) expires at 10.
+    return a.allowed && c.allowed && dec(d, false, 1, 5)
+}
+
+fn test_sliding_log_model() -> bool {
+    // Against a brute-force count of allowed stamps in (now - window, now].
+    var s = mk_slog(7, 50)
+    var allowed: [i64] = seq_new()
+    var r = Rng { s: 51 }
+    var now: i64 = 0
+    for step in 0..5000 {
+        now = now + rbelow(&mut r, 12)
+        var count = 0
+        for t in allowed {
+            if t > now - 50 {
+                count += 1
+            }
+        }
+        let d = dolomite::sliding_log_take(&mut s, 1, now)
+        if d.allowed != (count < 7) {
+            return false
+        }
+        if d.allowed {
+            push(allowed, now)
+        }
+    }
+    return dolomite::sliding_log_memory_bytes(&s) < 10000
+}
+
+fn test_sliding_log_clock_back() -> bool {
+    var s = mk_slog(1, 10)
+    let a = dolomite::sliding_log_take(&mut s, 1, 100)
+    let c = dolomite::sliding_log_take(&mut s, 1, 5)
+    return a.allowed && !c.allowed && c.retry_after == 10
+}
+
+fn test_sliding_log_invalid() -> bool {
+    return code(dolomite::sliding_log_new(0, 1)) == 1 && code(dolomite::sliding_log_new(16777217, 1)) == 1 && code(dolomite::sliding_log_new(1, 0)) == 1
+}
+
+fn test_sliding_log_round_trip() -> bool {
+    var s = mk_slog(4, 100)
+    for i in 0..10 {
+        let d = dolomite::sliding_log_take(&mut s, 1, (i * 30) as i64)
+    }
+    let e = dolomite::sliding_log_to_bytes(&s)
+    match dolomite::sliding_log_from_bytes(&e) {
+        Ok(u0) => {
+            var u = u0
+            for i in 10..40 {
+                let x = dolomite::sliding_log_take(&mut s, 1, (i * 13) as i64 + 200)
+                let y = dolomite::sliding_log_take(&mut u, 1, (i * 13) as i64 + 200)
+                if x.allowed != y.allowed || x.retry_after != y.retry_after {
+                    return false
+                }
+            }
+            return true
+        }
+        Err(z) => { return false }
+    }
+}
+
+fn test_sliding_window_estimate() -> bool {
+    var s = mk_swin(10, 100)
+    let a = dolomite::sliding_window_take(&mut s, 10, 50)
+    let c = dolomite::sliding_window_take(&mut s, 1, 60)
+    // At 150: half of the previous window still counts, 10 * 50 / 100 = 5.
+    let d = dolomite::sliding_window_take(&mut s, 5, 150)
+    let e = dolomite::sliding_window_take(&mut s, 1, 150)
+    // At 160: 10 * 40 / 100 = 4, plus 5: one more fits.
+    let f = dolomite::sliding_window_take(&mut s, 1, 160)
+    return dec(a, true, 0, 0) && !c.allowed && dec(d, true, 0, 0) && !e.allowed && f.allowed
+}
+
+fn test_sliding_window_retry_after() -> bool {
+    var s = mk_swin(10, 100)
+    let a = dolomite::sliding_window_take(&mut s, 10, 0)
+    // At 150 the previous window weighs 10 * 50 / 100 = 5: room for 5.
+    let c = dolomite::sliding_window_take(&mut s, 2, 150)
+    // At 151 four more need 10 * (100 - e) <= (10 - 2 - 4) * 100: e >= 60.
+    let d = dolomite::sliding_window_take(&mut s, 4, 151)
+    let e = dolomite::sliding_window_take(&mut s, 4, 151 + d.retry_after - 1)
+    let f = dolomite::sliding_window_take(&mut s, 4, 151 + d.retry_after)
+    return a.allowed && c.allowed && !d.allowed && d.retry_after == 9 && !e.allowed && f.allowed
+}
+
+fn test_sliding_window_skips_empty_windows() -> bool {
+    var s = mk_swin(3, 10)
+    let a = dolomite::sliding_window_take(&mut s, 3, 5)
+    // Two windows later nothing of the old window counts.
+    let c = dolomite::sliding_window_take(&mut s, 3, 25)
+    return a.allowed && dec(c, true, 0, 0)
+}
+
+fn test_sliding_window_negative_times() -> bool {
+    var s = mk_swin(2, 10)
+    let a = dolomite::sliding_window_take(&mut s, 2, -15)
+    let c = dolomite::sliding_window_take(&mut s, 1, -11)
+    let start1 = s.start
+    // At -1 a new window starts at -10; the old one weighs 2 * 1 / 10.
+    let d = dolomite::sliding_window_take(&mut s, 1, -1)
+    return a.allowed && !c.allowed && start1 == -20 && s.start == -10 && dec(d, true, 0, 0)
+}
+
+fn test_sliding_window_never_exceeds_double() -> bool {
+    // The estimate allows at most 2 * limit in any window (and exactly
+    // limit when traffic is even).
+    var s = mk_swin(20, 100)
+    var stamps: [i64] = seq_new()
+    var r = Rng { s: 52 }
+    var now: i64 = 0
+    for step in 0..20000 {
+        now = now + rbelow(&mut r, 3)
+        let d = dolomite::sliding_window_take(&mut s, 1, now)
+        if d.allowed {
+            push(stamps, now)
+        }
+    }
+    var lo = 0
+    for hi in 0..len(stamps) {
+        while stamps[lo] <= stamps[hi] - 100 {
+            lo += 1
+        }
+        if hi - lo + 1 > 40 {
+            return false
+        }
+    }
+    return true
+}
+
+fn test_sliding_window_invalid() -> bool {
+    return code(dolomite::sliding_window_new(0, 1)) == 1 && code(dolomite::sliding_window_new(1, 0)) == 1 && code(dolomite::sliding_window_new(4611686018427387904, 2)) == 1
+}
+
+fn test_sliding_window_round_trip() -> bool {
+    var s = mk_swin(5, 60)
+    let a = dolomite::sliding_window_take(&mut s, 3, 70)
+    let e = dolomite::sliding_window_to_bytes(&s)
+    match dolomite::sliding_window_from_bytes(&e) {
+        Ok(u0) => {
+            var u = u0
+            let x = dolomite::sliding_window_take(&mut s, 2, 100)
+            let y = dolomite::sliding_window_take(&mut u, 2, 100)
+            return x.allowed == y.allowed && x.remaining == y.remaining
+        }
+        Err(z) => { return false }
+    }
+}
+
+fn test_sliding_window_decode_rejects_unaligned_start() -> bool {
+    var s = mk_swin(5, 60)
+    let a = dolomite::sliding_window_take(&mut s, 3, 70)
+    var e = dolomite::sliding_window_to_bytes(&s)
+    // start at 4 + 16 = 20.
+    put_at(&mut e, 20, 61)
+    fix_checksum(&mut e)
+    return code(dolomite::sliding_window_from_bytes(&e)) == 8
+}
+
+// ---------------------------------------------------------------------------
+// Decay
+// ---------------------------------------------------------------------------
+
+fn test_ewma_basic() -> bool {
+    var e = mk_ewma(0.5)
+    let a = dolomite::ewma_add(&mut e, 10.0)
+    let v1 = dolomite::ewma_value(&e)
+    let c = dolomite::ewma_add(&mut e, 20.0)
+    let v2 = dolomite::ewma_value(&e)
+    let d = dolomite::ewma_add(&mut e, 20.0)
+    return v1 == 10.0 && v2 == 15.0 && dolomite::ewma_value(&e) == 17.5
+}
+
+fn test_ewma_span() -> bool {
+    match dolomite::ewma_new_span(3.0) {
+        Ok(e) => { return e.alpha == 0.5 }
+        Err(x) => { return false }
+    }
+}
+
+fn test_ewma_rejects_bad_input() -> bool {
+    var e = mk_ewma(0.3)
+    let zero = 0.0
+    let a = dolomite::ewma_add(&mut e, zero / zero)
+    let c = dolomite::ewma_add(&mut e, 1.0 / zero)
+    return !a && !c && e.count == 0 && code(dolomite::ewma_new(0.0)) == 1 && code(dolomite::ewma_new(1.5)) == 1 && code(dolomite::ewma_new_span(0.5)) == 1
+}
+
+fn test_ewma_converges() -> bool {
+    var e = mk_ewma(0.1)
+    for i in 0..500 {
+        let a = dolomite::ewma_add(&mut e, 42.0)
+    }
+    return feq(dolomite::ewma_value(&e), 42.0, 1.0e-9)
+}
+
+fn test_ewma_round_trip() -> bool {
+    var e = mk_ewma(0.25)
+    let a = dolomite::ewma_add(&mut e, 3.0)
+    let c = dolomite::ewma_add(&mut e, 7.0)
+    let enc = dolomite::ewma_to_bytes(&e)
+    match dolomite::ewma_from_bytes(&enc) {
+        Ok(f) => { return f.value == e.value && f.alpha == 0.25 && f.count == 2 }
+        Err(x) => { return false }
+    }
+}
+
+fn test_decay_avg_time_constant() -> bool {
+    var a = mk_davg(10.0)
+    let x = dolomite::decay_avg_add(&mut a, 0.0, 0)
+    let y = dolomite::decay_avg_add(&mut a, 100.0, 10)
+    // One time constant: 1 - 1/e = 63.2%.
+    return feq(dolomite::decay_avg_value(&a), 63.212055882855765, 1.0e-12)
+}
+
+fn test_decay_avg_same_time_no_weight() -> bool {
+    var a = mk_davg(10.0)
+    let x = dolomite::decay_avg_add(&mut a, 5.0, 0)
+    let y = dolomite::decay_avg_add(&mut a, 100.0, 0)
+    let z = dolomite::decay_avg_add(&mut a, 100.0, -5)
+    return dolomite::decay_avg_value(&a) == 5.0 && a.count == 3
+}
+
+fn test_decay_avg_irregular_equals_steps() -> bool {
+    // One gap of 2 equals two gaps of 1 with the same value.
+    var a = mk_davg(3.0)
+    var c = mk_davg(3.0)
+    let x1 = dolomite::decay_avg_add(&mut a, 1.0, 0)
+    let x2 = dolomite::decay_avg_add(&mut a, 9.0, 2)
+    let y1 = dolomite::decay_avg_add(&mut c, 1.0, 0)
+    let y2 = dolomite::decay_avg_add(&mut c, 9.0, 1)
+    let y3 = dolomite::decay_avg_add(&mut c, 9.0, 2)
+    return feq(dolomite::decay_avg_value(&a), dolomite::decay_avg_value(&c), 1.0e-12)
+}
+
+fn test_decay_avg_invalid_and_round_trip() -> bool {
+    var a = mk_davg(4.0)
+    let x = dolomite::decay_avg_add(&mut a, 2.0, 7)
+    let e = dolomite::decay_avg_to_bytes(&a)
+    match dolomite::decay_avg_from_bytes(&e) {
+        Ok(c) => { return c.value == 2.0 && c.last == 7 && code(dolomite::decay_avg_new(0.0)) == 1 && code(dolomite::decay_avg_new(-1.0)) == 1 }
+        Err(y) => { return false }
+    }
+}
+
+fn test_decay_counter_half_life() -> bool {
+    var c = mk_dcount(10.0)
+    let a = dolomite::decay_counter_add(&mut c, 8.0, 0)
+    let v10 = dolomite::decay_counter_value(&c, 10)
+    let v20 = dolomite::decay_counter_value(&c, 20)
+    let d = dolomite::decay_counter_add(&mut c, 2.0, 20)
+    return feq(v10, 4.0, 1.0e-12) && feq(v20, 2.0, 1.0e-12) && feq(dolomite::decay_counter_value(&c, 20), 4.0, 1.0e-12)
+}
+
+fn test_decay_counter_rate() -> bool {
+    // One event per time unit for a long time: rate tends to 1 / (1 - e^(-1/tau)) / tau, about 1.
+    var c = mk_dcount(100.0)
+    for t in 0..5000 {
+        let a = dolomite::decay_counter_add(&mut c, 1.0, t as i64)
+    }
+    let r = dolomite::decay_counter_rate(&c, 4999)
+    return feq(r, 1.0, 0.01)
+}
+
+fn test_decay_counter_time_back() -> bool {
+    var c = mk_dcount(10.0)
+    let a = dolomite::decay_counter_add(&mut c, 1.0, 100)
+    let d = dolomite::decay_counter_add(&mut c, 1.0, 50)
+    return dolomite::decay_counter_value(&c, 100) == 2.0 && dolomite::decay_counter_value(&c, 0) == 2.0
+}
+
+fn test_decay_counter_invalid_and_round_trip() -> bool {
+    var c = mk_dcount(5.0)
+    let a = dolomite::decay_counter_add(&mut c, 3.0, 10)
+    let e = dolomite::decay_counter_to_bytes(&c)
+    match dolomite::decay_counter_from_bytes(&e) {
+        Ok(d) => { return dolomite::decay_counter_value(&d, 15) == dolomite::decay_counter_value(&c, 15) && code(dolomite::decay_counter_new(0.0)) == 1 }
+        Err(x) => { return false }
+    }
+}
+
+fn test_load_avg_linux_constants() -> bool {
+    match dolomite::load_avg_new(5, 60) {
+        Ok(a) => {
+            match dolomite::load_avg_new(5, 300) {
+                Ok(c) => {
+                    match dolomite::load_avg_new(5, 900) {
+                        Ok(d) => { return a.exp_fixed == 1884 && c.exp_fixed == 2014 && d.exp_fixed == 2037 }
+                        Err(x) => { return false }
+                    }
+                }
+                Err(x) => { return false }
+            }
+        }
+        Err(x) => { return false }
+    }
+}
+
+fn test_load_avg_kernel_sequence() -> bool {
+    // calc_load from the Linux kernel, one runnable task for a minute, then
+    // none: values computed with the kernel's arithmetic.
+    let want = [164, 315, 454, 582, 700, 808, 908, 1000, 1084, 1162, 1233, 1299, 1194, 1098, 1010, 929, 854, 785, 722, 664, 610, 561, 516, 474]
+    var l = mk_load(1884)
+    for i in 0..24 {
+        var active: i64 = 1
+        if i >= 12 {
+            active = 0
+        }
+        dolomite::load_avg_sample(&mut l, active)
+        if l.load != (want[i] as i64) {
+            return false
+        }
+    }
+    return true
+}
+
+fn test_load_avg_steady_state() -> bool {
+    var l = mk_load(1884)
+    for i in 0..720 {
+        dolomite::load_avg_sample(&mut l, 3)
+    }
+    return l.load == 6144 && dolomite::load_avg_hundredths(&l) == 300 && dolomite::load_avg_value(&l) == 3.0
+}
+
+fn test_load_avg_hundredths_rounding() -> bool {
+    var l = mk_load(1884)
+    dolomite::load_avg_sample(&mut l, 1)
+    // 164 / 2048 = 0.080: printed 0.08.
+    return dolomite::load_avg_hundredths(&l) == 8
+}
+
+fn test_load_avg_invalid_and_round_trip() -> bool {
+    var l = mk_load(2014)
+    dolomite::load_avg_sample(&mut l, 5)
+    dolomite::load_avg_sample(&mut l, -3)
+    let e = dolomite::load_avg_to_bytes(&l)
+    match dolomite::load_avg_from_bytes(&e) {
+        Ok(m) => { return m.load == l.load && m.exp_fixed == 2014 && code(dolomite::load_avg_new_fixed(2049)) == 1 && code(dolomite::load_avg_new(0, 5)) == 1 && code(dolomite::load_avg_new(1000, 5)) == 1 }
+        Err(x) => { return false }
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Decoding never stops the program
+//
+// Each test mutates an encoding hundreds of times (fixing the checksum so
+// the structural checks run), and cuts it at every length; whatever
+// decodes is then used, which must not stop the program either.
+// ---------------------------------------------------------------------------
+
+fn test_fuzz_bloom() -> bool {
+    var x = mk_bloom(300, 0.01, 1)
+    for i in 0..200 {
+        let a = dolomite::bloom_add_i64(&mut x, i as i64)
+    }
+    let e = dolomite::bloom_to_bytes(&x)
+    var r = Rng { s: 1000 }
+    var accepted = 0
+    for it in 0..300 {
+        let m = mutate(&e, &mut r, 1 + (it % 3))
+        match dolomite::bloom_from_bytes(&m) {
+            Ok(v0) => {
+                var v = v0
+                let a = dolomite::bloom_add_i64(&mut v, 5)
+            let c = dolomite::bloom_contains_i64(&v, 6)
+            let d = dolomite::bloom_estimate_count(&v)
+            let f = dolomite::bloom_union(&mut v, &x)
+                let again = dolomite::bloom_to_bytes(&v)
+                accepted += 1
+            }
+            Err(err) => { }
+        }
+    }
+    for n in 0..len(e) - 8 {
+        let c = cut(&e, n)
+        match dolomite::bloom_from_bytes(&c) {
+            Ok(v) => { return false }
+            Err(err) => { }
+        }
+    }
+    // The unmodified encoding still decodes.
+    return code(dolomite::bloom_from_bytes(&e)) == 0 && accepted >= 0
+}
+
+fn test_fuzz_cbloom() -> bool {
+    var x = mk_cbloom(300, 0.01, 1)
+    for i in 0..200 {
+        dolomite::cbloom_add_i64(&mut x, (i % 50) as i64)
+    }
+    let e = dolomite::cbloom_to_bytes(&x)
+    var r = Rng { s: 1001 }
+    var accepted = 0
+    for it in 0..300 {
+        let m = mutate(&e, &mut r, 1 + (it % 3))
+        match dolomite::cbloom_from_bytes(&m) {
+            Ok(v0) => {
+                var v = v0
+                dolomite::cbloom_add_i64(&mut v, 5)
+            let c = dolomite::cbloom_remove_i64(&mut v, 6)
+            let d = dolomite::cbloom_count_i64(&v, 7)
+            let f = dolomite::cbloom_merge(&mut v, &x)
+                let again = dolomite::cbloom_to_bytes(&v)
+                accepted += 1
+            }
+            Err(err) => { }
+        }
+    }
+    for n in 0..len(e) - 8 {
+        let c = cut(&e, n)
+        match dolomite::cbloom_from_bytes(&c) {
+            Ok(v) => { return false }
+            Err(err) => { }
+        }
+    }
+    // The unmodified encoding still decodes.
+    return code(dolomite::cbloom_from_bytes(&e)) == 0 && accepted >= 0
+}
+
+fn test_fuzz_cuckoo() -> bool {
+    var x = mk_cuckoo(64, 8, 1)
+    var n: i64 = 0
+    while dolomite::cuckoo_insert_i64(&mut x, n) {
+        n += 1
+    }
+    let e = dolomite::cuckoo_to_bytes(&x)
+    var r = Rng { s: 1002 }
+    var accepted = 0
+    for it in 0..300 {
+        let m = mutate(&e, &mut r, 1 + (it % 3))
+        match dolomite::cuckoo_from_bytes(&m) {
+            Ok(v0) => {
+                var v = v0
+                for i in 0..80 {
+                let a = dolomite::cuckoo_remove_i64(&mut v, i as i64)
+                let c = dolomite::cuckoo_insert_i64(&mut v, (i * 7) as i64)
+                let d = dolomite::cuckoo_contains_i64(&v, i as i64)
+            }
+                let again = dolomite::cuckoo_to_bytes(&v)
+                accepted += 1
+            }
+            Err(err) => { }
+        }
+    }
+    for n in 0..len(e) - 8 {
+        let c = cut(&e, n)
+        match dolomite::cuckoo_from_bytes(&c) {
+            Ok(v) => { return false }
+            Err(err) => { }
+        }
+    }
+    // The unmodified encoding still decodes.
+    return code(dolomite::cuckoo_from_bytes(&e)) == 0 && accepted >= 0
+}
+
+fn test_fuzz_xor() -> bool {
+    var keys: [i64] = seq_new()
+    for i in 0..100 {
+        push(keys, i as i64)
+    }
+    let x = mk_xor(&keys, 16, 1)
+    let e = dolomite::xor_to_bytes(&x)
+    var r = Rng { s: 1003 }
+    var accepted = 0
+    for it in 0..300 {
+        let m = mutate(&e, &mut r, 1 + (it % 3))
+        match dolomite::xor_from_bytes(&m) {
+            Ok(v0) => {
+                var v = v0
+                for i in 0..200 {
+                let a = dolomite::xor_contains_i64(&v, i as i64)
+            }
+                let again = dolomite::xor_to_bytes(&v)
+                accepted += 1
+            }
+            Err(err) => { }
+        }
+    }
+    for n in 0..len(e) - 8 {
+        let c = cut(&e, n)
+        match dolomite::xor_from_bytes(&c) {
+            Ok(v) => { return false }
+            Err(err) => { }
+        }
+    }
+    // The unmodified encoding still decodes.
+    return code(dolomite::xor_from_bytes(&e)) == 0 && accepted >= 0
+}
+
+fn test_fuzz_hll_sparse() -> bool {
+    var x = mk_hll(12, 1)
+    for i in 0..300 {
+        dolomite::hll_add_i64(&mut x, i as i64)
+    }
+    let e = dolomite::hll_to_bytes(&x)
+    var r = Rng { s: 1004 }
+    var accepted = 0
+    for it in 0..300 {
+        let m = mutate(&e, &mut r, 1 + (it % 3))
+        match dolomite::hll_from_bytes(&m) {
+            Ok(v0) => {
+                var v = v0
+                let a = dolomite::hll_estimate(&v)
+            for i in 0..3000 {
+                dolomite::hll_add_i64(&mut v, i as i64)
+            }
+            let c = dolomite::hll_merge(&mut v, &x)
+            let d = dolomite::hll_estimate(&v)
+                let again = dolomite::hll_to_bytes(&v)
+                accepted += 1
+            }
+            Err(err) => { }
+        }
+    }
+    for n in 0..len(e) - 8 {
+        let c = cut(&e, n)
+        match dolomite::hll_from_bytes(&c) {
+            Ok(v) => { return false }
+            Err(err) => { }
+        }
+    }
+    // The unmodified encoding still decodes.
+    return code(dolomite::hll_from_bytes(&e)) == 0 && accepted >= 0
+}
+
+fn test_fuzz_hll_dense() -> bool {
+    var x = mk_hll(6, 1)
+    for i in 0..3000 {
+        dolomite::hll_add_i64(&mut x, i as i64)
+    }
+    let e = dolomite::hll_to_bytes(&x)
+    var r = Rng { s: 1005 }
+    var accepted = 0
+    for it in 0..300 {
+        let m = mutate(&e, &mut r, 1 + (it % 3))
+        match dolomite::hll_from_bytes(&m) {
+            Ok(v0) => {
+                var v = v0
+                let a = dolomite::hll_estimate(&v)
+            dolomite::hll_add_i64(&mut v, 99999)
+            let c = dolomite::hll_merge(&mut v, &x)
+            let d = dolomite::hll_count(&v)
+                let again = dolomite::hll_to_bytes(&v)
+                accepted += 1
+            }
+            Err(err) => { }
+        }
+    }
+    for n in 0..len(e) - 8 {
+        let c = cut(&e, n)
+        match dolomite::hll_from_bytes(&c) {
+            Ok(v) => { return false }
+            Err(err) => { }
+        }
+    }
+    // The unmodified encoding still decodes.
+    return code(dolomite::hll_from_bytes(&e)) == 0 && accepted >= 0
+}
+
+fn test_fuzz_minhash() -> bool {
+    var x = mk_minhash(32, 1)
+    for i in 0..100 {
+        dolomite::minhash_add_i64(&mut x, i as i64)
+    }
+    let e = dolomite::minhash_to_bytes(&x)
+    var r = Rng { s: 1006 }
+    var accepted = 0
+    for it in 0..300 {
+        let m = mutate(&e, &mut r, 1 + (it % 3))
+        match dolomite::minhash_from_bytes(&m) {
+            Ok(v0) => {
+                var v = v0
+                dolomite::minhash_add_i64(&mut v, 5)
+            let a = code(dolomite::minhash_jaccard(&v, &x))
+            let c = dolomite::minhash_merge(&mut v, &x)
+                let again = dolomite::minhash_to_bytes(&v)
+                accepted += 1
+            }
+            Err(err) => { }
+        }
+    }
+    for n in 0..len(e) - 8 {
+        let c = cut(&e, n)
+        match dolomite::minhash_from_bytes(&c) {
+            Ok(v) => { return false }
+            Err(err) => { }
+        }
+    }
+    // The unmodified encoding still decodes.
+    return code(dolomite::minhash_from_bytes(&e)) == 0 && accepted >= 0
+}
+
+fn test_fuzz_cms() -> bool {
+    var x = mk_cms(16, 3, true, 1)
+    for i in 0..100 {
+        let a = dolomite::cms_add_i64(&mut x, (i % 9) as i64, 1)
+    }
+    let e = dolomite::cms_to_bytes(&x)
+    var r = Rng { s: 1007 }
+    var accepted = 0
+    for it in 0..300 {
+        let m = mutate(&e, &mut r, 1 + (it % 3))
+        match dolomite::cms_from_bytes(&m) {
+            Ok(v0) => {
+                var v = v0
+                let a = dolomite::cms_add_i64(&mut v, 5, 3)
+            let c = dolomite::cms_estimate_i64(&v, 5)
+            let d = dolomite::cms_merge(&mut v, &x)
+                let again = dolomite::cms_to_bytes(&v)
+                accepted += 1
+            }
+            Err(err) => { }
+        }
+    }
+    for n in 0..len(e) - 8 {
+        let c = cut(&e, n)
+        match dolomite::cms_from_bytes(&c) {
+            Ok(v) => { return false }
+            Err(err) => { }
+        }
+    }
+    // The unmodified encoding still decodes.
+    return code(dolomite::cms_from_bytes(&e)) == 0 && accepted >= 0
+}
+
+fn test_fuzz_topk() -> bool {
+    var x = mk_topk(6, 1)
+    for i in 0..100 {
+        let a = dolomite::topk_add_i64(&mut x, (i % 13) as i64, 1)
+    }
+    let e = dolomite::topk_to_bytes(&x)
+    var r = Rng { s: 1008 }
+    var accepted = 0
+    for it in 0..300 {
+        let m = mutate(&e, &mut r, 1 + (it % 3))
+        match dolomite::topk_from_bytes(&m) {
+            Ok(v0) => {
+                var v = v0
+                for i in 0..60 {
+                let a = dolomite::topk_add_i64(&mut v, (i % 17) as i64, 2)
+            }
+            let c = dolomite::topk_top(&v, 3)
+            let d = dolomite::topk_min_count(&v)
+            let f = dolomite::topk_is_guaranteed(&v, 0, 2)
+                let again = dolomite::topk_to_bytes(&v)
+                accepted += 1
+            }
+            Err(err) => { }
+        }
+    }
+    for n in 0..len(e) - 8 {
+        let c = cut(&e, n)
+        match dolomite::topk_from_bytes(&c) {
+            Ok(v) => { return false }
+            Err(err) => { }
+        }
+    }
+    // The unmodified encoding still decodes.
+    return code(dolomite::topk_from_bytes(&e)) == 0 && accepted >= 0
+}
+
+fn test_fuzz_kll() -> bool {
+    var x = mk_kll(8, 1)
+    for i in 0..200 {
+        let a = dolomite::kll_add(&mut x, (i % 31) as f64)
+    }
+    let e = dolomite::kll_to_bytes(&x)
+    var r = Rng { s: 1009 }
+    var accepted = 0
+    for it in 0..300 {
+        let m = mutate(&e, &mut r, 1 + (it % 3))
+        match dolomite::kll_from_bytes(&m) {
+            Ok(v0) => {
+                var v = v0
+                for i in 0..100 {
+                let a = dolomite::kll_add(&mut v, i as f64)
+            }
+            let c = dolomite::kll_quantile(&v, 0.5)
+            let d = dolomite::kll_rank(&v, 3.0)
+            let f = dolomite::kll_merge(&mut v, &x)
+                let again = dolomite::kll_to_bytes(&v)
+                accepted += 1
+            }
+            Err(err) => { }
+        }
+    }
+    for n in 0..len(e) - 8 {
+        let c = cut(&e, n)
+        match dolomite::kll_from_bytes(&c) {
+            Ok(v) => { return false }
+            Err(err) => { }
+        }
+    }
+    // The unmodified encoding still decodes.
+    return code(dolomite::kll_from_bytes(&e)) == 0 && accepted >= 0
+}
+
+fn test_fuzz_reservoir() -> bool {
+    var x = mk_res(4, 1)
+    for i in 0..100 {
+        let a = dolomite::reservoir_offer_i64(&mut x, i as i64)
+    }
+    let e = dolomite::reservoir_to_bytes(&x)
+    var r = Rng { s: 1010 }
+    var accepted = 0
+    for it in 0..300 {
+        let m = mutate(&e, &mut r, 1 + (it % 3))
+        match dolomite::reservoir_from_bytes(&m) {
+            Ok(v0) => {
+                var v = v0
+                for i in 0..300 {
+                let a = dolomite::reservoir_offer_i64(&mut v, i as i64)
+            }
+            let c = dolomite::reservoir_item_i64(&v, 2)
+                let again = dolomite::reservoir_to_bytes(&v)
+                accepted += 1
+            }
+            Err(err) => { }
+        }
+    }
+    for n in 0..len(e) - 8 {
+        let c = cut(&e, n)
+        match dolomite::reservoir_from_bytes(&c) {
+            Ok(v) => { return false }
+            Err(err) => { }
+        }
+    }
+    // The unmodified encoding still decodes.
+    return code(dolomite::reservoir_from_bytes(&e)) == 0 && accepted >= 0
+}
+
+fn test_fuzz_wreservoir() -> bool {
+    var x = mk_wres(4, 1)
+    for i in 0..100 {
+        let a = dolomite::wreservoir_offer_i64(&mut x, i as i64, 1.5)
+    }
+    let e = dolomite::wreservoir_to_bytes(&x)
+    var r = Rng { s: 1011 }
+    var accepted = 0
+    for it in 0..300 {
+        let m = mutate(&e, &mut r, 1 + (it % 3))
+        match dolomite::wreservoir_from_bytes(&m) {
+            Ok(v0) => {
+                var v = v0
+                for i in 0..300 {
+                let a = dolomite::wreservoir_offer_i64(&mut v, i as i64, 2.0)
+            }
+            let c = dolomite::wreservoir_item_i64(&v, 2)
+                let again = dolomite::wreservoir_to_bytes(&v)
+                accepted += 1
+            }
+            Err(err) => { }
+        }
+    }
+    for n in 0..len(e) - 8 {
+        let c = cut(&e, n)
+        match dolomite::wreservoir_from_bytes(&c) {
+            Ok(v) => { return false }
+            Err(err) => { }
+        }
+    }
+    // The unmodified encoding still decodes.
+    return code(dolomite::wreservoir_from_bytes(&e)) == 0 && accepted >= 0
+}
+
+fn test_fuzz_ring() -> bool {
+    var x = mk_ring(3, 1)
+    let names = node_names(4)
+    for i in 0..4 {
+        let a = dolomite::ring_add(&mut x, &names[i])
+    }
+    let e = dolomite::ring_to_bytes(&x)
+    var r = Rng { s: 1012 }
+    var accepted = 0
+    for it in 0..300 {
+        let m = mutate(&e, &mut r, 1 + (it % 3))
+        match dolomite::ring_from_bytes(&m) {
+            Ok(v0) => {
+                var v = v0
+                for i in 0..50 {
+                let a = dolomite::ring_lookup_i64(&v, i as i64)
+            }
+            let n = b("node-1")
+            let c = dolomite::ring_remove(&mut v, &n)
+            let d = dolomite::ring_add(&mut v, &n)
+                let again = dolomite::ring_to_bytes(&v)
+                accepted += 1
+            }
+            Err(err) => { }
+        }
+    }
+    for n in 0..len(e) - 8 {
+        let c = cut(&e, n)
+        match dolomite::ring_from_bytes(&c) {
+            Ok(v) => { return false }
+            Err(err) => { }
+        }
+    }
+    // The unmodified encoding still decodes.
+    return code(dolomite::ring_from_bytes(&e)) == 0 && accepted >= 0
+}
+
+fn test_fuzz_token_bucket() -> bool {
+    var x = mk_tb(10, 3, 7, 0)
+    let a = dolomite::token_bucket_take(&mut x, 4, 5)
+    let e = dolomite::token_bucket_to_bytes(&x)
+    var r = Rng { s: 1013 }
+    var accepted = 0
+    for it in 0..300 {
+        let m = mutate(&e, &mut r, 1 + (it % 3))
+        match dolomite::token_bucket_from_bytes(&m) {
+            Ok(v0) => {
+                var v = v0
+                for i in 0..50 {
+                let a = dolomite::token_bucket_take(&mut v, 1, (i * 3) as i64)
+            }
+                let again = dolomite::token_bucket_to_bytes(&v)
+                accepted += 1
+            }
+            Err(err) => { }
+        }
+    }
+    for n in 0..len(e) - 8 {
+        let c = cut(&e, n)
+        match dolomite::token_bucket_from_bytes(&c) {
+            Ok(v) => { return false }
+            Err(err) => { }
+        }
+    }
+    // The unmodified encoding still decodes.
+    return code(dolomite::token_bucket_from_bytes(&e)) == 0 && accepted >= 0
+}
+
+fn test_fuzz_gcra() -> bool {
+    var x = mk_gcra(10, 3)
+    let a = dolomite::gcra_take(&mut x, 2, 5)
+    let e = dolomite::gcra_to_bytes(&x)
+    var r = Rng { s: 1014 }
+    var accepted = 0
+    for it in 0..300 {
+        let m = mutate(&e, &mut r, 1 + (it % 3))
+        match dolomite::gcra_from_bytes(&m) {
+            Ok(v0) => {
+                var v = v0
+                for i in 0..50 {
+                let a = dolomite::gcra_take(&mut v, 1, (i * 3) as i64)
+            }
+                let again = dolomite::gcra_to_bytes(&v)
+                accepted += 1
+            }
+            Err(err) => { }
+        }
+    }
+    for n in 0..len(e) - 8 {
+        let c = cut(&e, n)
+        match dolomite::gcra_from_bytes(&c) {
+            Ok(v) => { return false }
+            Err(err) => { }
+        }
+    }
+    // The unmodified encoding still decodes.
+    return code(dolomite::gcra_from_bytes(&e)) == 0 && accepted >= 0
+}
+
+fn test_fuzz_sliding_log() -> bool {
+    var x = mk_slog(5, 50)
+    for i in 0..20 {
+        let a = dolomite::sliding_log_take(&mut x, 1, (i * 4) as i64)
+    }
+    let e = dolomite::sliding_log_to_bytes(&x)
+    var r = Rng { s: 1015 }
+    var accepted = 0
+    for it in 0..300 {
+        let m = mutate(&e, &mut r, 1 + (it % 3))
+        match dolomite::sliding_log_from_bytes(&m) {
+            Ok(v0) => {
+                var v = v0
+                for i in 0..50 {
+                let a = dolomite::sliding_log_take(&mut v, 2, (i * 3) as i64)
+            }
+                let again = dolomite::sliding_log_to_bytes(&v)
+                accepted += 1
+            }
+            Err(err) => { }
+        }
+    }
+    for n in 0..len(e) - 8 {
+        let c = cut(&e, n)
+        match dolomite::sliding_log_from_bytes(&c) {
+            Ok(v) => { return false }
+            Err(err) => { }
+        }
+    }
+    // The unmodified encoding still decodes.
+    return code(dolomite::sliding_log_from_bytes(&e)) == 0 && accepted >= 0
+}
+
+fn test_fuzz_sliding_window() -> bool {
+    var x = mk_swin(5, 50)
+    for i in 0..20 {
+        let a = dolomite::sliding_window_take(&mut x, 1, (i * 4) as i64)
+    }
+    let e = dolomite::sliding_window_to_bytes(&x)
+    var r = Rng { s: 1016 }
+    var accepted = 0
+    for it in 0..300 {
+        let m = mutate(&e, &mut r, 1 + (it % 3))
+        match dolomite::sliding_window_from_bytes(&m) {
+            Ok(v0) => {
+                var v = v0
+                for i in 0..50 {
+                let a = dolomite::sliding_window_take(&mut v, 2, (i * 3) as i64)
+            }
+                let again = dolomite::sliding_window_to_bytes(&v)
+                accepted += 1
+            }
+            Err(err) => { }
+        }
+    }
+    for n in 0..len(e) - 8 {
+        let c = cut(&e, n)
+        match dolomite::sliding_window_from_bytes(&c) {
+            Ok(v) => { return false }
+            Err(err) => { }
+        }
+    }
+    // The unmodified encoding still decodes.
+    return code(dolomite::sliding_window_from_bytes(&e)) == 0 && accepted >= 0
+}
+
+fn test_fuzz_ewma() -> bool {
+    var x = mk_ewma(0.2)
+    let a = dolomite::ewma_add(&mut x, 3.0)
+    let e = dolomite::ewma_to_bytes(&x)
+    var r = Rng { s: 1017 }
+    var accepted = 0
+    for it in 0..300 {
+        let m = mutate(&e, &mut r, 1 + (it % 3))
+        match dolomite::ewma_from_bytes(&m) {
+            Ok(v0) => {
+                var v = v0
+                let a = dolomite::ewma_add(&mut v, 4.0)
+            let c = dolomite::ewma_value(&v)
+                let again = dolomite::ewma_to_bytes(&v)
+                accepted += 1
+            }
+            Err(err) => { }
+        }
+    }
+    for n in 0..len(e) - 8 {
+        let c = cut(&e, n)
+        match dolomite::ewma_from_bytes(&c) {
+            Ok(v) => { return false }
+            Err(err) => { }
+        }
+    }
+    // The unmodified encoding still decodes.
+    return code(dolomite::ewma_from_bytes(&e)) == 0 && accepted >= 0
+}
+
+fn test_fuzz_decay_avg() -> bool {
+    var x = mk_davg(5.0)
+    let a = dolomite::decay_avg_add(&mut x, 3.0, 9)
+    let e = dolomite::decay_avg_to_bytes(&x)
+    var r = Rng { s: 1018 }
+    var accepted = 0
+    for it in 0..300 {
+        let m = mutate(&e, &mut r, 1 + (it % 3))
+        match dolomite::decay_avg_from_bytes(&m) {
+            Ok(v0) => {
+                var v = v0
+                let a = dolomite::decay_avg_add(&mut v, 4.0, 20)
+            let c = dolomite::decay_avg_value(&v)
+                let again = dolomite::decay_avg_to_bytes(&v)
+                accepted += 1
+            }
+            Err(err) => { }
+        }
+    }
+    for n in 0..len(e) - 8 {
+        let c = cut(&e, n)
+        match dolomite::decay_avg_from_bytes(&c) {
+            Ok(v) => { return false }
+            Err(err) => { }
+        }
+    }
+    // The unmodified encoding still decodes.
+    return code(dolomite::decay_avg_from_bytes(&e)) == 0 && accepted >= 0
+}
+
+fn test_fuzz_decay_counter() -> bool {
+    var x = mk_dcount(5.0)
+    let a = dolomite::decay_counter_add(&mut x, 3.0, 9)
+    let e = dolomite::decay_counter_to_bytes(&x)
+    var r = Rng { s: 1019 }
+    var accepted = 0
+    for it in 0..300 {
+        let m = mutate(&e, &mut r, 1 + (it % 3))
+        match dolomite::decay_counter_from_bytes(&m) {
+            Ok(v0) => {
+                var v = v0
+                let a = dolomite::decay_counter_add(&mut v, 4.0, 20)
+            let c = dolomite::decay_counter_rate(&v, 30)
+                let again = dolomite::decay_counter_to_bytes(&v)
+                accepted += 1
+            }
+            Err(err) => { }
+        }
+    }
+    for n in 0..len(e) - 8 {
+        let c = cut(&e, n)
+        match dolomite::decay_counter_from_bytes(&c) {
+            Ok(v) => { return false }
+            Err(err) => { }
+        }
+    }
+    // The unmodified encoding still decodes.
+    return code(dolomite::decay_counter_from_bytes(&e)) == 0 && accepted >= 0
+}
+
+fn test_fuzz_load_avg() -> bool {
+    var x = mk_load(1884)
+    dolomite::load_avg_sample(&mut x, 4)
+    let e = dolomite::load_avg_to_bytes(&x)
+    var r = Rng { s: 1020 }
+    var accepted = 0
+    for it in 0..300 {
+        let m = mutate(&e, &mut r, 1 + (it % 3))
+        match dolomite::load_avg_from_bytes(&m) {
+            Ok(v0) => {
+                var v = v0
+                dolomite::load_avg_sample(&mut v, 4)
+            let c = dolomite::load_avg_hundredths(&v)
+                let again = dolomite::load_avg_to_bytes(&v)
+                accepted += 1
+            }
+            Err(err) => { }
+        }
+    }
+    for n in 0..len(e) - 8 {
+        let c = cut(&e, n)
+        match dolomite::load_avg_from_bytes(&c) {
+            Ok(v) => { return false }
+            Err(err) => { }
+        }
+    }
+    // The unmodified encoding still decodes.
+    return code(dolomite::load_avg_from_bytes(&e)) == 0 && accepted >= 0
+}
+
+fn test_ring_add_refuses_past_point_limit() -> bool {
+    // 65536 points per node: a 4097th node would pass 2^28 points.
+    var r = mk_ring(65536, 1)
+    let names = node_names(4)
+    let a = dolomite::ring_add(&mut r, &names[0])
+    r.nodes = seq_new()
+    for i in 0..4096 {
+        push(r.nodes, b("x"))
+    }
+    // The ring's own state is now inconsistent; only the limit check matters.
+    let c = dolomite::ring_add(&mut r, &names[1])
+    return a == 0 && c == -1
+}

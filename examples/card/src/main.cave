@@ -1,0 +1,116 @@
+// card: approximate distinct count and most frequent lines of standard input.
+//
+//     card [TOP] [P] < lines
+//
+// Counts the distinct lines with a HyperLogLog sketch of 2^P registers
+// (default P = 14, about 0.8% standard error, 16 KiB) and finds the TOP
+// (default 10) most frequent lines with a Space-Saving summary of 8 * TOP
+// counters. Memory does not grow with the input beyond the summary's keys.
+// Compare with `sort | uniq | wc -l` and `sort | uniq -c | sort -rn | head`.
+
+fn arg_or(i: i32, dflt: i64) -> i64 {
+    if args::count() <= i {
+        return dflt
+    }
+    var a: bytes = seq_new()
+    let g = args::get(i, &mut a)
+    match std::parse_i64_decimal(&a) {
+        Some(v) => { return v }
+        None => { return -1 }
+    }
+}
+
+fn say(s: &bytes) {
+    let w = fs::write_all(1, s)
+}
+
+fn fail(msg: &str) -> i32 {
+    let w = fs::write_str(2, msg)
+    return 2
+}
+
+use std::Result
+
+fn main() -> i32 {
+    let top = arg_or(1, 10)
+    let p = arg_or(2, 14)
+    if top < 1 || top > 100000 || p < 4 || p > 18 {
+        return fail("usage: card [TOP 1..100000] [P 4..18] < lines\n")
+    }
+    var input: bytes = seq_new()
+    match fs::read_stdin(&mut input) {
+        Ok(n) => { }
+        Err(e) => { return fail("card: cannot read standard input\n") }
+    }
+    match report(&input, top as i32, p as i32) {
+        Ok(out) => { say(&out) }
+        Err(e) => {
+            let w = fs::write_str(2, "card: ")
+            let m = dolomite::error_message(e)
+            let w2 = fs::write_str(2, &m)
+            return fail("\n")
+        }
+    }
+    return 0
+}
+
+fn report(input: &bytes, top: i32, p: i32) -> Result<bytes, dolomite::DoloError> {
+    var h = dolomite::hll_new(p, 0)?
+    var t = dolomite::topk_new(top * 8, 0)?
+    var lines: i64 = 0
+    var start = 0
+    let n = len(input)
+    for i in 0..n + 1 {
+        if i == n || input[i] == '\n' {
+            // A final line without a newline still counts; an empty tail does not.
+            if i < n || i > start {
+                let line = input[start:i]
+                dolomite::hll_add(&mut h, line)
+                let a = dolomite::topk_add(&mut t, line, 1)
+                lines += 1
+            }
+            start = i + 1
+        }
+    }
+    var out: bytes = seq_new()
+    std::append_str(&mut out, "lines            ")
+    std::append_i64_decimal(&mut out, lines)
+    std::append_str(&mut out, "\ndistinct (est.)  ")
+    std::append_i64_decimal(&mut out, dolomite::hll_count(&h))
+    std::append_str(&mut out, "  (standard error ")
+    std::append_f64_fixed(&mut out, 100.0 * dolomite::hll_standard_error(p), 2)
+    std::append_str(&mut out, "%)\nsketch memory    ")
+    std::append_i64_decimal(&mut out, dolomite::hll_memory_bytes(&h) + dolomite::topk_memory_bytes(&t))
+    std::append_str(&mut out, " bytes\n\ntop lines: count, possible overcount, * if certainly among the top\n")
+    let slots = dolomite::topk_top(&t, top)
+    for s in slots {
+        let c = t.counts[s]
+        for j in digits(c)..9 { push(out, ' ') }
+        std::append_i64_decimal(&mut out, c)
+        std::append_str(&mut out, "  +")
+        std::append_i64_decimal(&mut out, t.errors[s])
+        for j in digits(t.errors[s])..6 { push(out, ' ') }
+        if dolomite::topk_is_guaranteed(&t, s, top) {
+            std::append_str(&mut out, " * ")
+        } else {
+            std::append_str(&mut out, "   ")
+        }
+        let r = &t.keys[s]
+        for b in r {
+            push(out, b)
+        }
+        push(out, '\n')
+    }
+    return Result::Ok(out)
+}
+
+fn digits(x: i64) -> i32 {
+    var d = 1
+    var v = x
+    while v >= 10 {
+        v = v / 10
+        d += 1
+    }
+    return d
+}
+

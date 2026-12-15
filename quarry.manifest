@@ -1,0 +1,14 @@
+name:dolomite
+version:0.1.0
+description:Probabilistic and streaming data structures: Bloom, counting Bloom, cuckoo and XOR filters, HyperLogLog, MinHash, Count-Min, top-k, KLL quantiles, reservoir sampling, consistent hashing, rate limiters and decaying averages.
+license:MIT OR Apache-2.0
+category:utilities
+category:databases
+keyword:bloom-filter
+keyword:hyperloglog
+keyword:sketch
+keyword:count-min
+keyword:quantiles
+keyword:consistent-hashing
+keyword:rate-limiting
+keyword:sampling

@@ -1,0 +1,4521 @@
+// Dolomite — probabilistic and streaming data structures for Cave.
+//
+//   Membership   Bloom, CountingBloom, Cuckoo, Xor (static)
+//   Counting     Hll (HyperLogLog), MinHash, CountMin, TopK (Space-Saving)
+//   Quantiles    Kll
+//   Sampling     Reservoir (Algorithm L), WeightedReservoir (A-ExpJ)
+//   Placement    jump_hash, rendezvous_*, HashRing
+//   Rate limits  TokenBucket, Gcra, SlidingLog, SlidingWindow
+//   Decay        Ewma, DecayAvg, DecayCounter, LoadAvg
+//
+// Every structure has `*_to_bytes` / `*_from_bytes` (a versioned format with
+// a checksum; decoding never stops the program on bad input) and
+// `*_memory_bytes`. Items are byte strings (`&[u8]`) or `i64`; hashing is
+// xxHash64 with a caller-chosen seed.
+//
+// Unsigned 64-bit arithmetic is done on `i64`: addition and multiplication
+// wrap identically, and the few places that need an unsigned shift,
+// comparison or remainder use the helpers below.
+
+use std::Option
+use std::Result
+
+// ===========================================================================
+// Errors
+// ===========================================================================
+
+/// What went wrong in a constructor, a build or a decode.
+pub enum DoloError {
+    InvalidArgument,
+    Incompatible,
+    Truncated,
+    BadMagic,
+    WrongKind,
+    UnsupportedVersion,
+    BadChecksum,
+    Corrupt,
+    BuildFailed,
+}
+
+/// A short English description of an error, such as "checksum mismatch".
+pub fn error_message(e: DoloError) -> str {
+    match e {
+        InvalidArgument => { return "invalid argument" }
+        Incompatible => { return "sketches are not compatible" }
+        Truncated => { return "data is truncated" }
+        BadMagic => { return "not dolomite data" }
+        WrongKind => { return "data holds a different structure" }
+        UnsupportedVersion => { return "unsupported format version" }
+        BadChecksum => { return "checksum mismatch" }
+        Corrupt => { return "data is corrupt" }
+        BuildFailed => { return "construction failed" }
+    }
+}
+
+/// A stable numeric code for an error (1 to 9), for tests and logs: InvalidArgument 1, Incompatible 2, Truncated 3, BadMagic 4, WrongKind 5, UnsupportedVersion 6, BadChecksum 7, Corrupt 8, BuildFailed 9.
+pub fn error_code(e: DoloError) -> i32 {
+    match e {
+        InvalidArgument => { return 1 }
+        Incompatible => { return 2 }
+        Truncated => { return 3 }
+        BadMagic => { return 4 }
+        WrongKind => { return 5 }
+        UnsupportedVersion => { return 6 }
+        BadChecksum => { return 7 }
+        Corrupt => { return 8 }
+        BuildFailed => { return 9 }
+    }
+}
+
+// ===========================================================================
+// 64-bit helpers
+// ===========================================================================
+
+fn min_i64() -> i64 {
+    return -9223372036854775807 - 1
+}
+
+fn max_i64() -> i64 {
+    return 9223372036854775807
+}
+
+// Logical (unsigned) shift right, 0 <= n <= 63.
+fn lsr(x: i64, n: i64) -> i64 {
+    if n <= 0 {
+        return x
+    }
+    return (x >> n) & ~(min_i64() >> (n - 1))
+}
+
+// Rotate left by r, 1 <= r <= 63.
+fn rotl(x: i64, r: i64) -> i64 {
+    return (x << r) | lsr(x, 64 - r)
+}
+
+// Unsigned a < b.
+fn ult(a: i64, b: i64) -> bool {
+    return (a ^ min_i64()) < (b ^ min_i64())
+}
+
+// Unsigned x mod m, for m > 0.
+fn urem(x: i64, m: i64) -> i64 {
+    if x >= 0 {
+        return x % m
+    }
+    let half = lsr(x, 1) % m
+    return (half * 2 + (x & 1)) % m
+}
+
+// The number of leading zero bits of x (64 for 0).
+fn nlz(x: i64) -> i32 {
+    if x < 0 {
+        return 0
+    }
+    if x == 0 {
+        return 64
+    }
+    var t = x
+    var p = 0
+    if t >= 4294967296 {
+        t = t >> 32
+        p += 32
+    }
+    if t >= 65536 {
+        t = t >> 16
+        p += 16
+    }
+    if t >= 256 {
+        t = t >> 8
+        p += 8
+    }
+    if t >= 16 {
+        t = t >> 4
+        p += 4
+    }
+    if t >= 4 {
+        t = t >> 2
+        p += 2
+    }
+    if t >= 2 {
+        p += 1
+    }
+    return 63 - p
+}
+
+// The number of set bits of x.
+fn popcount(x: i64) -> i32 {
+    var v = x - (lsr(x, 1) & 6148914691236517205)
+    v = (v & 3689348814741910323) + (lsr(v, 2) & 3689348814741910323)
+    v = (v + lsr(v, 4)) & 1085102592571150095
+    return lsr(v * 72340172838076673, 56) as i32
+}
+
+// The smallest power of two >= x, for 1 <= x <= 2^30.
+fn pow2_at_least(x: i64) -> i64 {
+    var p: i64 = 1
+    while p < x {
+        p = p * 2
+    }
+    return p
+}
+
+// a + b, saturating at the i64 maximum (both non-negative).
+fn sat_add(a: i64, b: i64) -> i64 {
+    if a > max_i64() - b {
+        return max_i64()
+    }
+    return a + b
+}
+
+// ===========================================================================
+// Hashing: xxHash64 and the SplitMix64 finalizer
+// ===========================================================================
+
+fn xp1() -> i64 {
+    return -7046029288634856825
+}
+
+fn xp2() -> i64 {
+    return -4417276706812531889
+}
+
+fn xp3() -> i64 {
+    return 1609587929392839161
+}
+
+fn xp4() -> i64 {
+    return -8796714831421723037
+}
+
+fn xp5() -> i64 {
+    return 2870177450012600261
+}
+
+fn golden() -> i64 {
+    return -7046029254386353131
+}
+
+fn read64(b: &[u8], i: i32) -> i64 {
+    var v: i64 = 0
+    var j = 7
+    while j >= 0 {
+        v = (v << 8) | (b[i + j] as i64)
+        j -= 1
+    }
+    return v
+}
+
+fn read32(b: &[u8], i: i32) -> i64 {
+    return (b[i] as i64) | ((b[i + 1] as i64) << 8) | ((b[i + 2] as i64) << 16) | ((b[i + 3] as i64) << 24)
+}
+
+fn xround(acc: i64, input: i64) -> i64 {
+    return rotl(acc + input * xp2(), 31) * xp1()
+}
+
+fn xmerge(acc: i64, val: i64) -> i64 {
+    return (acc ^ xround(0, val)) * xp1() + xp4()
+}
+
+fn xavalanche(h0: i64) -> i64 {
+    var h = h0
+    h = h ^ lsr(h, 33)
+    h = h * xp2()
+    h = h ^ lsr(h, 29)
+    h = h * xp3()
+    return h ^ lsr(h, 32)
+}
+
+/// The xxHash64 of `data` with `seed`, the same 64 bits as the reference XXH64 (as a signed `i64`).
+pub fn hash_bytes(data: &[u8], seed: i64) -> i64 {
+    let n = len(data)
+    var i = 0
+    var h: i64 = 0
+    if n >= 32 {
+        var v1 = seed + xp1() + xp2()
+        var v2 = seed + xp2()
+        var v3 = seed
+        var v4 = seed - xp1()
+        while i + 32 <= n {
+            v1 = xround(v1, read64(data, i))
+            v2 = xround(v2, read64(data, i + 8))
+            v3 = xround(v3, read64(data, i + 16))
+            v4 = xround(v4, read64(data, i + 24))
+            i += 32
+        }
+        h = rotl(v1, 1) + rotl(v2, 7) + rotl(v3, 12) + rotl(v4, 18)
+        h = xmerge(h, v1)
+        h = xmerge(h, v2)
+        h = xmerge(h, v3)
+        h = xmerge(h, v4)
+    } else {
+        h = seed + xp5()
+    }
+    h = h + (n as i64)
+    while i + 8 <= n {
+        h = h ^ xround(0, read64(data, i))
+        h = rotl(h, 27) * xp1() + xp4()
+        i += 8
+    }
+    if i + 4 <= n {
+        h = h ^ (read32(data, i) * xp1())
+        h = rotl(h, 23) * xp2() + xp3()
+        i += 4
+    }
+    while i < n {
+        h = h ^ ((data[i] as i64) * xp5())
+        h = rotl(h, 11) * xp1()
+        i += 1
+    }
+    return xavalanche(h)
+}
+
+/// The xxHash64 of the 8 little-endian bytes of `x` with `seed`: equal to `hash_bytes` of those bytes, without building them.
+pub fn hash_i64(x: i64, seed: i64) -> i64 {
+    var h = seed + xp5() + 8
+    h = h ^ xround(0, x)
+    h = rotl(h, 27) * xp1() + xp4()
+    return xavalanche(h)
+}
+
+/// The SplitMix64 finalizer: a bijection on 64-bit values that spreads every input bit over the output. Used to derive further hash values from one.
+pub fn mix64(x: i64) -> i64 {
+    var z = x
+    z = (z ^ lsr(z, 30)) * -4658895280553007687
+    z = (z ^ lsr(z, 27)) * -7723592293110705685
+    return z ^ lsr(z, 31)
+}
+
+// ===========================================================================
+// Random numbers (SplitMix64) and f64 math
+// ===========================================================================
+
+// Advance a SplitMix64 state; returns the new state. The output for that
+// step is mix64(new state).
+fn rng_step(state: i64) -> i64 {
+    return state + golden()
+}
+
+// A double in (0, 1) from 64 random bits: never 0, never 1.
+fn unit_open(bits: i64) -> f64 {
+    return ((lsr(bits, 11) as f64) + 0.5) * 1.1102230246251565e-16
+}
+
+fn ln2() -> f64 {
+    return 0.6931471805599453
+}
+
+fn is_finite(x: f64) -> bool {
+    return x == x && x <= 1.7976931348623157e308 && x >= -1.7976931348623157e308
+}
+
+fn pos_inf() -> f64 {
+    let zero = 0.0
+    return 1.0 / zero
+}
+
+// x * 2^e by exact power-of-two steps.
+fn scale2(x: f64, e: i32) -> f64 {
+    var r = x
+    var k = e
+    while k > 60 {
+        r = r * 1152921504606846976.0
+        k -= 60
+    }
+    while k < -60 {
+        r = r * 8.673617379884035e-19
+        k += 60
+    }
+    let one: i64 = 1
+    if k > 0 {
+        r = r * ((one << (k as i64)) as f64)
+    } else if k < 0 {
+        r = r / ((one << ((-k) as i64)) as f64)
+    }
+    return r
+}
+
+/// The natural logarithm of `x` (Cave's `std` has none). Within 3 units in the last place; `ln(0.0)` is `-inf`, a negative `x` or NaN gives NaN, `ln(inf)` is `inf`.
+pub fn ln(x: f64) -> f64 {
+    if x != x || x < 0.0 {
+        let zero = 0.0
+        return zero / zero
+    }
+    if x == 0.0 {
+        return -pos_inf()
+    }
+    if !is_finite(x) {
+        return x
+    }
+    var m = x
+    var k = 0
+    while m >= 1152921504606846976.0 {
+        m = m * 8.673617379884035e-19
+        k += 60
+    }
+    while m < 8.673617379884035e-19 {
+        m = m * 1152921504606846976.0
+        k -= 60
+    }
+    while m >= 1.4142135623730951 {
+        m = m * 0.5
+        k += 1
+    }
+    while m < 0.7071067811865476 {
+        m = m * 2.0
+        k -= 1
+    }
+    // ln(m) = 2 atanh(s), s = (m - 1) / (m + 1), |s| < 0.1716.
+    let s = (m - 1.0) / (m + 1.0)
+    let z = s * s
+    var p = 1.0 / 27.0
+    var j = 25
+    while j >= 1 {
+        p = p * z + 1.0 / (j as f64)
+        j -= 2
+    }
+    let kf = k as f64
+    return kf * 0.6931471803691238 + (2.0 * s * p + kf * 1.9082149292705877e-10)
+}
+
+/// `e` raised to `x` (Cave's `std` has none). Within 1 unit in the last place for normal results; underflows to 0 below about -745 and overflows to `inf` above about 709.78; NaN gives NaN.
+pub fn exp(x: f64) -> f64 {
+    if x != x {
+        return x
+    }
+    if x > 709.782712893384 {
+        return pos_inf()
+    }
+    if x < -745.2 {
+        return 0.0
+    }
+    let kf = std::round(x / ln2())
+    let k = kf as i32
+    // r = x - k ln 2, with ln 2 split so that k * hi is exact.
+    let r = (x - kf * 0.6931471803691238) - kf * 1.9082149292705877e-10
+    // Taylor series to r^17 (|r| <= 0.347).
+    var p = 1.0
+    var j = 17
+    while j >= 1 {
+        p = 1.0 + p * r / (j as f64)
+        j -= 1
+    }
+    return scale2(p, k)
+}
+
+// ===========================================================================
+// f64 bit patterns (for serialization)
+// ===========================================================================
+
+fn f64_to_bits(x: f64) -> i64 {
+    if x != x {
+        return 9221120237041090560
+    }
+    var sign: i64 = 0
+    var a = x
+    if x < 0.0 {
+        sign = min_i64()
+        a = -x
+    } else if x == 0.0 {
+        if 1.0 / x < 0.0 {
+            return min_i64()
+        }
+        return 0
+    }
+    if !is_finite(a) {
+        return sign | 9218868437227405312
+    }
+    var e = 0
+    while a >= 1152921504606846976.0 {
+        a = a * 8.673617379884035e-19
+        e += 60
+    }
+    while a < 1.0 {
+        a = a * 1152921504606846976.0
+        e -= 60
+    }
+    // 1 <= a < 2^60: put the leading bit at position 52.
+    let p = 63 - nlz(a as i64)
+    let one: i64 = 1
+    if p < 52 {
+        a = a * ((one << ((52 - p) as i64)) as f64)
+        e -= 52 - p
+    } else if p > 52 {
+        a = a / ((one << ((p - 52) as i64)) as f64)
+        e += p - 52
+    }
+    let m = a as i64
+    let biased = e + 52 + 1023
+    if biased >= 1 {
+        return sign | ((biased as i64) << 52) | (m & 4503599627370495)
+    }
+    return sign | (m >> ((1 - biased) as i64))
+}
+
+fn f64_from_bits(bits: i64) -> f64 {
+    let e = ((bits >> 52) & 2047) as i32
+    let m = bits & 4503599627370495
+    var r = 0.0
+    if e == 2047 {
+        if m != 0 {
+            let zero = 0.0
+            return zero / zero
+        }
+        r = pos_inf()
+    } else if e == 0 {
+        r = scale2(m as f64, -1074)
+    } else {
+        r = scale2((m | 4503599627370496) as f64, e - 1075)
+    }
+    if bits < 0 {
+        return -r
+    }
+    return r
+}
+
+// ===========================================================================
+// Serialization framing
+//
+// Every encoding is: 'D' 'L' kind version | payload | xxh64(all before, 0)
+// as 8 little-endian bytes. Integers are little-endian; f64 as its bits.
+// ===========================================================================
+
+fn put_u8(out: &mut bytes, v: i32) {
+    push(out, (v & 255) as u8)
+}
+
+fn put_i32(out: &mut bytes, v: i32) {
+    put_i64n(out, v as i64, 4)
+}
+
+fn put_i64(out: &mut bytes, v: i64) {
+    put_i64n(out, v, 8)
+}
+
+fn put_i64n(out: &mut bytes, v: i64, n: i32) {
+    var x = v
+    for i in 0..n {
+        push(out, (x & 255) as u8)
+        x = lsr(x, 8)
+    }
+}
+
+fn put_f64(out: &mut bytes, v: f64) {
+    put_i64(out, f64_to_bits(v))
+}
+
+fn put_bool(out: &mut bytes, v: bool) {
+    if v {
+        push(out, 1)
+    } else {
+        push(out, 0)
+    }
+}
+
+fn put_blob(out: &mut bytes, b: &[u8]) {
+    put_i32(out, len(b))
+    std::append_bytes(out, b)
+}
+
+fn frame_start(kind: u8, version: u8) -> bytes {
+    var out: bytes = seq_new()
+    push(out, 'D')
+    push(out, 'L')
+    push(out, kind)
+    push(out, version)
+    return out
+}
+
+fn frame_finish(out: &mut bytes) {
+    let h = hash_bytes(out, 0)
+    put_i64(out, h)
+}
+
+// A cursor over encoded data. Reads past the end return 0 and clear `ok`,
+// so a decoder checks `ok` once at the end instead of after every read.
+struct Reader {
+    pos: i32,
+    end: i32,
+    ok: bool,
+}
+
+fn get_u8(r: &mut Reader, d: &[u8]) -> i32 {
+    if !r.ok || r.pos + 1 > r.end {
+        r.ok = false
+        return 0
+    }
+    let v = d[r.pos] as i32
+    r.pos = r.pos + 1
+    return v
+}
+
+fn get_n(r: &mut Reader, d: &[u8], n: i32) -> i64 {
+    if !r.ok || n > r.end - r.pos {
+        r.ok = false
+        return 0
+    }
+    var v: i64 = 0
+    var j = n - 1
+    while j >= 0 {
+        v = (v << 8) | (d[r.pos + j] as i64)
+        j -= 1
+    }
+    r.pos = r.pos + n
+    return v
+}
+
+fn get_i64(r: &mut Reader, d: &[u8]) -> i64 {
+    return get_n(r, d, 8)
+}
+
+// A 4-byte signed value.
+fn get_i32(r: &mut Reader, d: &[u8]) -> i32 {
+    let v = get_n(r, d, 4)
+    if v >= 2147483648 {
+        return (v - 4294967296) as i32
+    }
+    return v as i32
+}
+
+fn get_f64(r: &mut Reader, d: &[u8]) -> f64 {
+    return f64_from_bits(get_i64(r, d))
+}
+
+fn get_bool(r: &mut Reader, d: &[u8]) -> bool {
+    let v = get_u8(r, d)
+    if v > 1 {
+        r.ok = false
+    }
+    return v == 1
+}
+
+// Whether `n` more items of `size` bytes each can still be read. Checked
+// before allocating, so a corrupt count cannot ask for a huge allocation.
+fn can_read(r: &Reader, n: i64, size: i64) -> bool {
+    if !r.ok || n < 0 {
+        return false
+    }
+    return n * size <= (r.end - r.pos) as i64
+}
+
+fn get_blob(r: &mut Reader, d: &[u8]) -> bytes {
+    var out: bytes = seq_new()
+    let n = get_i32(r, d)
+    if !can_read(r, n as i64, 1) {
+        r.ok = false
+        return out
+    }
+    std::append_byte_slice(&mut out, d[r.pos:r.pos + n])
+    r.pos = r.pos + n
+    return out
+}
+
+// Check the frame of `d` for structure `kind`. On success the reader covers
+// the payload.
+fn frame_open(d: &[u8], kind: u8, version: u8) -> Result<Reader, DoloError> {
+    let n = len(d)
+    if n < 12 {
+        if n >= 2 && (d[0] != 'D' || d[1] != 'L') {
+            return Result::Err(DoloError::BadMagic)
+        }
+        return Result::Err(DoloError::Truncated)
+    }
+    if d[0] != 'D' || d[1] != 'L' {
+        return Result::Err(DoloError::BadMagic)
+    }
+    if d[2] != kind {
+        return Result::Err(DoloError::WrongKind)
+    }
+    if d[3] != version {
+        return Result::Err(DoloError::UnsupportedVersion)
+    }
+    let want = hash_bytes(d[0:n - 8], 0)
+    if read64(d, n - 8) != want {
+        return Result::Err(DoloError::BadChecksum)
+    }
+    return Result::Ok(Reader { pos: 4, end: n - 8, ok: true })
+}
+
+// Whether the reader consumed the whole payload without running short.
+fn frame_done(r: &Reader) -> bool {
+    return r.ok && r.pos == r.end
+}
+
+// The error for a payload that did not end where it should.
+fn frame_error(r: &Reader) -> DoloError {
+    if !r.ok {
+        return DoloError::Truncated
+    }
+    return DoloError::Corrupt
+}
+
+/// The structure an encoding holds, from its third byte: 'B' Bloom, 'C' CountingBloom, 'K' Cuckoo, 'X' Xor, 'H' Hll, 'M' MinHash, 'S' CountMin, 'T' TopK, 'Q' Kll, 'R' Reservoir, 'W' WeightedReservoir, 'G' HashRing, 'b' TokenBucket, 'g' Gcra, 'l' SlidingLog, 'w' SlidingWindow, 'e' Ewma, 'a' DecayAvg, 'd' DecayCounter, 'L' LoadAvg. Returns 0 when `data` does not start like a Dolomite encoding.
+pub fn encoded_kind(data: &[u8]) -> u8 {
+    if len(data) < 12 || data[0] != 'D' || data[1] != 'L' {
+        return 0
+    }
+    return data[2]
+}
+
+// Payload byte counts for memory accounting.
+fn seq_i64_bytes(v: &[i64]) -> i64 {
+    return (len(v) as i64) * 8
+}
+
+fn seq_i32_bytes(v: &[i32]) -> i64 {
+    return (len(v) as i64) * 4
+}
+
+fn seq_f64_bytes(v: &[f64]) -> i64 {
+    return (len(v) as i64) * 8
+}
+
+// Each `bytes` element: its own length plus 16 bytes of sequence header.
+fn seq_bytes_bytes(v: &[bytes]) -> i64 {
+    var t: i64 = 0
+    for b in &v {
+        t = t + (len(b) as i64) + 16
+    }
+    return t
+}
+
+// ===========================================================================
+// Bloom filter
+// ===========================================================================
+
+/// A Bloom filter: a set of items that answers "possibly present" or "definitely absent". `words` holds the `bits` bits; `k` positions are set per item, chosen by enhanced double hashing from one xxHash64 of the item. `items` counts the adds that set at least one new bit.
+pub struct Bloom {
+    words: [i64],
+    bits: i64,
+    k: i32,
+    seed: i64,
+    items: i64,
+}
+
+fn max_filter_bits() -> i64 {
+    return 17179869184
+}
+
+/// The number of bits that gives false-positive rate `p` for `n` items with the best number of hashes: ceil(-n ln p / (ln 2)^2). Returns 0 when `n < 1` or `p` is not strictly between 0 and 1.
+pub fn bloom_optimal_bits(n: i64, p: f64) -> i64 {
+    if n < 1 || !(p > 0.0 && p < 1.0) {
+        return 0
+    }
+    let m = std::ceil(-(n as f64) * ln(p) / (ln2() * ln2()))
+    if m > 9.0e18 {
+        return max_i64()
+    }
+    let r = m as i64
+    if r < 1 {
+        return 1
+    }
+    return r
+}
+
+/// The number of hash functions that minimises the false-positive rate of a filter of `bits` bits holding `n` items: round(bits / n * ln 2), at least 1 and at most 32.
+pub fn bloom_optimal_hashes(bits: i64, n: i64) -> i32 {
+    if bits < 1 || n < 1 {
+        return 1
+    }
+    let k = std::round((bits as f64) / (n as f64) * ln2())
+    if k < 1.0 {
+        return 1
+    }
+    if k > 32.0 {
+        return 32
+    }
+    return k as i32
+}
+
+/// The false-positive rate theory predicts for a filter of `bits` bits and `k` hashes after `n` distinct items: (1 - e^(-k n / bits))^k.
+pub fn bloom_fpp(bits: i64, k: i32, n: i64) -> f64 {
+    if bits < 1 || k < 1 || n < 1 {
+        return 0.0
+    }
+    let fill = 1.0 - exp(-(k as f64) * (n as f64) / (bits as f64))
+    return exp((k as f64) * ln(fill))
+}
+
+/// A Bloom filter sized for `n` items at false-positive rate `p`, with the optimal number of hashes. `InvalidArgument` when `n < 1`, `p` is not strictly between 0 and 1, or the filter would need more than 2^34 bits (2 GiB).
+pub fn bloom_new(n: i64, p: f64, seed: i64) -> Result<Bloom, DoloError> {
+    let m = bloom_optimal_bits(n, p)
+    if m < 1 || m > max_filter_bits() {
+        return Result::Err(DoloError::InvalidArgument)
+    }
+    return bloom_with_size(m, bloom_optimal_hashes(m, n), seed)
+}
+
+/// A Bloom filter of exactly `bits` bits (1 to 2^34) and `k` hashes (1 to 32). `InvalidArgument` otherwise.
+pub fn bloom_with_size(bits: i64, k: i32, seed: i64) -> Result<Bloom, DoloError> {
+    if bits < 1 || bits > max_filter_bits() || k < 1 || k > 32 {
+        return Result::Err(DoloError::InvalidArgument)
+    }
+    var words: [i64] = seq_new()
+    let nw = (bits + 63) / 64
+    for i in 0..nw {
+        push(words, 0)
+    }
+    return Result::Ok(Bloom { words: words, bits: bits, k: k, seed: seed, items: 0 })
+}
+
+// The second hash for double hashing.
+fn second_hash(h: i64) -> i64 {
+    return mix64(h ^ golden())
+}
+
+/// Add an item given by its 64-bit hash (for callers that hash items themselves). Returns `true` when at least one bit was newly set, `false` when the item was already (possibly) present.
+pub fn bloom_add_hash(b: &mut Bloom, h: i64) -> bool {
+    var x = h
+    var y = second_hash(h)
+    let m = b.bits
+    var changed = false
+    let one: i64 = 1
+    for i in 0..b.k {
+        let idx = urem(x, m)
+        let w = (idx >> 6) as i32
+        let bit = one << (idx & 63)
+        let old = b.words[w]
+        if (old & bit) == 0 {
+            b.words[w] = old | bit
+            changed = true
+        }
+        x = x + y
+        y = y + (i as i64)
+    }
+    if changed {
+        b.items = b.items + 1
+    }
+    return changed
+}
+
+/// Whether an item given by its 64-bit hash may be present.
+pub fn bloom_contains_hash(b: &Bloom, h: i64) -> bool {
+    var x = h
+    var y = second_hash(h)
+    let m = b.bits
+    let one: i64 = 1
+    for i in 0..b.k {
+        let idx = urem(x, m)
+        if (b.words[(idx >> 6) as i32] & (one << (idx & 63))) == 0 {
+            return false
+        }
+        x = x + y
+        y = y + (i as i64)
+    }
+    return true
+}
+
+/// Add a byte-string item. Returns `true` when at least one bit was newly set (the item was certainly new).
+pub fn bloom_add(b: &mut Bloom, item: &[u8]) -> bool {
+    let h = hash_bytes(item, b.seed)
+    return bloom_add_hash(b, h)
+}
+
+/// Add an `i64` item. Returns `true` when at least one bit was newly set.
+pub fn bloom_add_i64(b: &mut Bloom, item: i64) -> bool {
+    let h = hash_i64(item, b.seed)
+    return bloom_add_hash(b, h)
+}
+
+/// Whether a byte-string item may be present: `false` means it was never added; `true` is wrong with about the false-positive rate.
+pub fn bloom_contains(b: &Bloom, item: &[u8]) -> bool {
+    return bloom_contains_hash(b, hash_bytes(item, b.seed))
+}
+
+/// Whether an `i64` item may be present.
+pub fn bloom_contains_i64(b: &Bloom, item: i64) -> bool {
+    return bloom_contains_hash(b, hash_i64(item, b.seed))
+}
+
+/// The number of adds that set a new bit: the distinct items added, minus the few that were false positives when added.
+pub fn bloom_len(b: &Bloom) -> i64 {
+    return b.items
+}
+
+/// The number of bits set.
+pub fn bloom_bit_count(b: &Bloom) -> i64 {
+    var t: i64 = 0
+    for w in b.words {
+        t = t + (popcount(w) as i64)
+    }
+    return t
+}
+
+/// An estimate of the number of distinct items from the share of bits set (Swamidass and Baldi): -(bits / k) ln(1 - set / bits). Useful after a union, or when items were counted elsewhere. `inf` when every bit is set.
+pub fn bloom_estimate_count(b: &Bloom) -> f64 {
+    let x = bloom_bit_count(b) as f64
+    let m = b.bits as f64
+    if x >= m {
+        return pos_inf()
+    }
+    return -(m / (b.k as f64)) * ln(1.0 - x / m)
+}
+
+/// The false-positive rate of the filter as it is now: (set bits / bits)^k, the chance that `k` random positions are all set.
+pub fn bloom_current_fpp(b: &Bloom) -> f64 {
+    let f = (bloom_bit_count(b) as f64) / (b.bits as f64)
+    if f <= 0.0 {
+        return 0.0
+    }
+    return exp((b.k as f64) * ln(f))
+}
+
+/// Whether two filters have the same size, hashes and seed, so that union and intersection are meaningful.
+pub fn bloom_compatible(a: &Bloom, b: &Bloom) -> bool {
+    return a.bits == b.bits && a.k == b.k && a.seed == b.seed
+}
+
+/// Make `a` the union of `a` and `b` (bitwise OR): it then may contain every item of either. Returns `false`, changing nothing, when they are not compatible. The item count becomes `bloom_estimate_count`, rounded.
+pub fn bloom_union(a: &mut Bloom, b: &Bloom) -> bool {
+    if !bloom_compatible(a, b) {
+        return false
+    }
+    for i in 0..len(a.words) {
+        a.words[i] = a.words[i] | b.words[i]
+    }
+    bloom_recount(a)
+    return true
+}
+
+/// Make `a` the intersection of `a` and `b` (bitwise AND). Every item in both is still reported present; the false-positive rate can be higher than a filter built from the intersection alone. Returns `false`, changing nothing, when they are not compatible.
+pub fn bloom_intersect(a: &mut Bloom, b: &Bloom) -> bool {
+    if !bloom_compatible(a, b) {
+        return false
+    }
+    for i in 0..len(a.words) {
+        a.words[i] = a.words[i] & b.words[i]
+    }
+    bloom_recount(a)
+    return true
+}
+
+fn bloom_recount(a: &mut Bloom) {
+    let e = bloom_estimate_count(a)
+    if is_finite(e) && e < 9.0e18 {
+        a.items = std::round(e) as i64
+    } else {
+        a.items = max_i64()
+    }
+}
+
+/// Remove every item, keeping the size, hashes and seed.
+pub fn bloom_clear(b: &mut Bloom) {
+    for i in 0..len(b.words) {
+        b.words[i] = 0
+    }
+    b.items = 0
+}
+
+/// The bytes of storage the filter holds: bits / 8, rounded up to whole 64-bit words.
+pub fn bloom_memory_bytes(b: &Bloom) -> i64 {
+    return seq_i64_bytes(&b.words)
+}
+
+/// Encode the filter (kind 'B', version 1).
+pub fn bloom_to_bytes(b: &Bloom) -> bytes {
+    var out = frame_start('B', 1)
+    put_i64(&mut out, b.bits)
+    put_i32(&mut out, b.k)
+    put_i64(&mut out, b.seed)
+    put_i64(&mut out, b.items)
+    for w in b.words {
+        put_i64(&mut out, w)
+    }
+    frame_finish(&mut out)
+    return out
+}
+
+/// Decode a filter written by `bloom_to_bytes`. Checks the frame, the checksum, the sizes and that no bit beyond the size is set.
+pub fn bloom_from_bytes(data: &[u8]) -> Result<Bloom, DoloError> {
+    var r = frame_open(data, 'B', 1)?
+    let bits = get_i64(&mut r, data)
+    let k = get_i32(&mut r, data)
+    let seed = get_i64(&mut r, data)
+    let items = get_i64(&mut r, data)
+    if !r.ok {
+        return Result::Err(DoloError::Truncated)
+    }
+    if bits < 1 || bits > max_filter_bits() || k < 1 || k > 32 || items < 0 {
+        return Result::Err(DoloError::Corrupt)
+    }
+    let nw = (bits + 63) / 64
+    if !can_read(&r, nw, 8) {
+        return Result::Err(DoloError::Corrupt)
+    }
+    var words: [i64] = seq_new()
+    for i in 0..nw {
+        push(words, get_i64(&mut r, data))
+    }
+    if !frame_done(&r) {
+        return Result::Err(frame_error(&r))
+    }
+    let tail = bits & 63
+    if tail != 0 {
+        let one: i64 = 1
+        let last = words[(nw - 1) as i32]
+        if (last & ~((one << tail) - 1)) != 0 {
+            return Result::Err(DoloError::Corrupt)
+        }
+    }
+    return Result::Ok(Bloom { words: words, bits: bits, k: k, seed: seed, items: items })
+}
+
+// ===========================================================================
+// Counting Bloom filter
+// ===========================================================================
+
+/// A counting Bloom filter: a Bloom filter with an 8-bit counter in place of each bit, so items can be removed. A counter that reaches 255 sticks there (it is never decremented again), which keeps every answer safe at the cost of a little accuracy.
+pub struct CountingBloom {
+    counters: bytes,
+    size: i64,
+    k: i32,
+    seed: i64,
+    items: i64,
+}
+
+fn max_counters() -> i64 {
+    return 1073741824
+}
+
+/// A counting Bloom filter sized for `n` items at false-positive rate `p` (one counter per bit of the equivalent Bloom filter). `InvalidArgument` for bad arguments or more than 2^30 counters.
+pub fn cbloom_new(n: i64, p: f64, seed: i64) -> Result<CountingBloom, DoloError> {
+    let m = bloom_optimal_bits(n, p)
+    if m < 1 || m > max_counters() {
+        return Result::Err(DoloError::InvalidArgument)
+    }
+    return cbloom_with_size(m, bloom_optimal_hashes(m, n), seed)
+}
+
+/// A counting Bloom filter with exactly `counters` counters (1 to 2^30) and `k` hashes (1 to 32).
+pub fn cbloom_with_size(counters: i64, k: i32, seed: i64) -> Result<CountingBloom, DoloError> {
+    if counters < 1 || counters > max_counters() || k < 1 || k > 32 {
+        return Result::Err(DoloError::InvalidArgument)
+    }
+    var c: bytes = seq_new()
+    for i in 0..counters {
+        push(c, 0)
+    }
+    return Result::Ok(CountingBloom { counters: c, size: counters, k: k, seed: seed, items: 0 })
+}
+
+// The smallest counter over an item's positions.
+fn cbloom_min(b: &CountingBloom, h: i64) -> i32 {
+    var x = h
+    var y = second_hash(h)
+    var lo = 255
+    for i in 0..b.k {
+        let c = b.counters[urem(x, b.size)] as i32
+        if c < lo {
+            lo = c
+        }
+        x = x + y
+        y = y + (i as i64)
+    }
+    return lo
+}
+
+/// Add an item by its 64-bit hash: every one of its counters goes up by one (255 stays 255).
+pub fn cbloom_add_hash(b: &mut CountingBloom, h: i64) {
+    var x = h
+    var y = second_hash(h)
+    for i in 0..b.k {
+        let idx = urem(x, b.size)
+        let c = b.counters[idx]
+        if c < 255 {
+            b.counters[idx] = c + 1
+        }
+        x = x + y
+        y = y + (i as i64)
+    }
+    b.items = b.items + 1
+}
+
+/// Remove an item by its 64-bit hash. Returns `false`, changing nothing, when the item is certainly absent (one of its counters is 0). Remove only items that were added: removing an absent item that happens to look present lowers other items' counters and can make them look absent.
+pub fn cbloom_remove_hash(b: &mut CountingBloom, h: i64) -> bool {
+    if cbloom_min(b, h) == 0 {
+        return false
+    }
+    var x = h
+    var y = second_hash(h)
+    for i in 0..b.k {
+        let idx = urem(x, b.size)
+        let c = b.counters[idx]
+        if c > 0 && c < 255 {
+            b.counters[idx] = c - 1
+        }
+        x = x + y
+        y = y + (i as i64)
+    }
+    if b.items > 0 {
+        b.items = b.items - 1
+    }
+    return true
+}
+
+/// Add a byte-string item.
+pub fn cbloom_add(b: &mut CountingBloom, item: &[u8]) {
+    let h = hash_bytes(item, b.seed)
+    cbloom_add_hash(b, h)
+}
+
+/// Add an `i64` item.
+pub fn cbloom_add_i64(b: &mut CountingBloom, item: i64) {
+    let h = hash_i64(item, b.seed)
+    cbloom_add_hash(b, h)
+}
+
+/// Remove a byte-string item; see `cbloom_remove_hash`.
+pub fn cbloom_remove(b: &mut CountingBloom, item: &[u8]) -> bool {
+    let h = hash_bytes(item, b.seed)
+    return cbloom_remove_hash(b, h)
+}
+
+/// Remove an `i64` item; see `cbloom_remove_hash`.
+pub fn cbloom_remove_i64(b: &mut CountingBloom, item: i64) -> bool {
+    let h = hash_i64(item, b.seed)
+    return cbloom_remove_hash(b, h)
+}
+
+/// Whether a byte-string item may be present.
+pub fn cbloom_contains(b: &CountingBloom, item: &[u8]) -> bool {
+    return cbloom_min(b, hash_bytes(item, b.seed)) > 0
+}
+
+/// Whether an `i64` item may be present.
+pub fn cbloom_contains_i64(b: &CountingBloom, item: i64) -> bool {
+    return cbloom_min(b, hash_i64(item, b.seed)) > 0
+}
+
+/// An upper bound on how many times a byte-string item is present (the smallest of its counters, at most 255). 0 means absent.
+pub fn cbloom_count(b: &CountingBloom, item: &[u8]) -> i32 {
+    return cbloom_min(b, hash_bytes(item, b.seed))
+}
+
+/// An upper bound on how many times an `i64` item is present (at most 255).
+pub fn cbloom_count_i64(b: &CountingBloom, item: i64) -> i32 {
+    return cbloom_min(b, hash_i64(item, b.seed))
+}
+
+/// Adds minus successful removes.
+pub fn cbloom_len(b: &CountingBloom) -> i64 {
+    return b.items
+}
+
+/// Whether two counting filters have the same size, hashes and seed.
+pub fn cbloom_compatible(a: &CountingBloom, b: &CountingBloom) -> bool {
+    return a.size == b.size && a.k == b.k && a.seed == b.seed
+}
+
+/// Add `b`'s counters into `a` (saturating at 255), as if `a` had also been given `b`'s items. Returns `false`, changing nothing, when they are not compatible.
+pub fn cbloom_merge(a: &mut CountingBloom, b: &CountingBloom) -> bool {
+    if !cbloom_compatible(a, b) {
+        return false
+    }
+    for i in 0..len(a.counters) {
+        let s = (a.counters[i] as i32) + (b.counters[i] as i32)
+        if s > 255 {
+            a.counters[i] = 255
+        } else {
+            a.counters[i] = s as u8
+        }
+    }
+    a.items = sat_add(a.items, b.items)
+    return true
+}
+
+/// Remove every item.
+pub fn cbloom_clear(b: &mut CountingBloom) {
+    for i in 0..len(b.counters) {
+        b.counters[i] = 0
+    }
+    b.items = 0
+}
+
+/// The bytes of storage the filter holds: one per counter.
+pub fn cbloom_memory_bytes(b: &CountingBloom) -> i64 {
+    return len(b.counters) as i64
+}
+
+/// Encode the filter (kind 'C', version 1).
+pub fn cbloom_to_bytes(b: &CountingBloom) -> bytes {
+    var out = frame_start('C', 1)
+    put_i64(&mut out, b.size)
+    put_i32(&mut out, b.k)
+    put_i64(&mut out, b.seed)
+    put_i64(&mut out, b.items)
+    std::append_bytes(&mut out, &b.counters)
+    frame_finish(&mut out)
+    return out
+}
+
+/// Decode a filter written by `cbloom_to_bytes`.
+pub fn cbloom_from_bytes(data: &[u8]) -> Result<CountingBloom, DoloError> {
+    var r = frame_open(data, 'C', 1)?
+    let size = get_i64(&mut r, data)
+    let k = get_i32(&mut r, data)
+    let seed = get_i64(&mut r, data)
+    let items = get_i64(&mut r, data)
+    if !r.ok {
+        return Result::Err(DoloError::Truncated)
+    }
+    if size < 1 || size > max_counters() || k < 1 || k > 32 || items < 0 {
+        return Result::Err(DoloError::Corrupt)
+    }
+    if !can_read(&r, size, 1) {
+        return Result::Err(DoloError::Corrupt)
+    }
+    var c: bytes = seq_new()
+    let n = size as i32
+    std::append_byte_slice(&mut c, data[r.pos:r.pos + n])
+    r.pos = r.pos + n
+    if !frame_done(&r) {
+        return Result::Err(frame_error(&r))
+    }
+    return Result::Ok(CountingBloom { counters: c, size: size, k: k, seed: seed, items: items })
+}
+
+// ===========================================================================
+// Cuckoo filter
+// ===========================================================================
+
+/// A cuckoo filter (Fan et al., 2014): a set of item fingerprints in buckets of four, two candidate buckets per item (partial-key cuckoo hashing). Unlike a Bloom filter it supports removal. Every slot takes two bytes whatever `fp_bits` is, about 16.8 bits per item at 95% load, so it beats a Bloom filter of the same memory on false positives only with 15- or 16-bit fingerprints; choose it for removal, not for space. `slots` holds `buckets * 4` fingerprints of `fp_bits` bits, two bytes each, 0 meaning empty. When an insert cannot find room after `max_kicks` relocations the last displaced fingerprint is kept aside (`victim_fp`, `victim_bucket`) and the filter is full: no item is ever lost, but further inserts return `false`.
+pub struct Cuckoo {
+    slots: bytes,
+    buckets: i64,
+    fp_bits: i32,
+    seed: i64,
+    count: i64,
+    victim_fp: i32,
+    victim_bucket: i64,
+    rng: i64,
+    max_kicks: i32,
+}
+
+/// A cuckoo filter with room for about `capacity` items (at most 2^29) and fingerprints of `fp_bits` bits (4 to 16). The bucket count is a power of two; it is doubled when the filter would otherwise have to be more than 96% full to hold `capacity` items. The false-positive rate is at most 8 / 2^fp_bits (0.012% for 16 bits). `InvalidArgument` otherwise.
+pub fn cuckoo_new(capacity: i64, fp_bits: i32, seed: i64) -> Result<Cuckoo, DoloError> {
+    if capacity < 1 || capacity > 536870912 || fp_bits < 4 || fp_bits > 16 {
+        return Result::Err(DoloError::InvalidArgument)
+    }
+    var per = capacity / 4
+    if per < 1 {
+        per = 1
+    }
+    var buckets = pow2_at_least(per)
+    if (capacity as f64) / ((buckets * 4) as f64) > 0.96 {
+        buckets = buckets * 2
+    }
+    var slots: bytes = seq_new()
+    for i in 0..buckets * 8 {
+        push(slots, 0)
+    }
+    return Result::Ok(Cuckoo { slots: slots, buckets: buckets, fp_bits: fp_bits, seed: seed, count: 0, victim_fp: 0, victim_bucket: 0, rng: mix64(seed), max_kicks: 500 })
+}
+
+fn ck_get(c: &Cuckoo, bucket: i64, j: i64) -> i32 {
+    let p = ((bucket * 4 + j) * 2) as i32
+    return (c.slots[p] as i32) | ((c.slots[p + 1] as i32) << 8)
+}
+
+fn ck_set(c: &mut Cuckoo, bucket: i64, j: i64, fp: i32) {
+    let p = ((bucket * 4 + j) * 2) as i32
+    c.slots[p] = (fp & 255) as u8
+    c.slots[p + 1] = ((fp >> 8) & 255) as u8
+}
+
+fn ck_fp(c: &Cuckoo, h: i64) -> i32 {
+    let f = lsr(h, (64 - c.fp_bits) as i64) as i32
+    if f == 0 {
+        return 1
+    }
+    return f
+}
+
+fn ck_alt(c: &Cuckoo, bucket: i64, fp: i32) -> i64 {
+    return bucket ^ (mix64(fp as i64) & (c.buckets - 1))
+}
+
+fn ck_try_put(c: &mut Cuckoo, bucket: i64, fp: i32) -> bool {
+    for j in 0..4 {
+        if ck_get(c, bucket, j as i64) == 0 {
+            ck_set(c, bucket, j as i64, fp)
+            return true
+        }
+    }
+    return false
+}
+
+fn ck_has(c: &Cuckoo, bucket: i64, fp: i32) -> bool {
+    for j in 0..4 {
+        if ck_get(c, bucket, j as i64) == fp {
+            return true
+        }
+    }
+    return false
+}
+
+fn ck_next(c: &mut Cuckoo) -> i64 {
+    c.rng = rng_step(c.rng)
+    return mix64(c.rng)
+}
+
+// Place `fp` starting at `bucket`, evicting as needed. On failure the last
+// displaced fingerprint becomes the victim.
+fn ck_place(c: &mut Cuckoo, bucket: i64, fp0: i32) {
+    var i = bucket
+    var fp = fp0
+    for n in 0..c.max_kicks {
+        let j = ck_next(c) & 3
+        let old = ck_get(c, i, j)
+        ck_set(c, i, j, fp)
+        fp = old
+        i = ck_alt(c, i, fp)
+        if ck_try_put(c, i, fp) {
+            return
+        }
+    }
+    c.victim_fp = fp
+    c.victim_bucket = i
+}
+
+/// Insert an item by its 64-bit hash. Returns `false`, changing nothing, when the filter is full. Inserting the same item twice stores it twice (a cuckoo filter is a multiset of fingerprints, at most 8 copies fit).
+pub fn cuckoo_insert_hash(c: &mut Cuckoo, h: i64) -> bool {
+    if c.victim_fp != 0 {
+        return false
+    }
+    let fp = ck_fp(c, h)
+    let i1 = h & (c.buckets - 1)
+    if ck_try_put(c, i1, fp) {
+        c.count = c.count + 1
+        return true
+    }
+    let i2 = ck_alt(c, i1, fp)
+    if ck_try_put(c, i2, fp) {
+        c.count = c.count + 1
+        return true
+    }
+    var start = i1
+    if (ck_next(c) & 1) == 1 {
+        start = i2
+    }
+    ck_place(c, start, fp)
+    c.count = c.count + 1
+    return true
+}
+
+/// Whether an item given by its 64-bit hash may be present.
+pub fn cuckoo_contains_hash(c: &Cuckoo, h: i64) -> bool {
+    let fp = ck_fp(c, h)
+    let i1 = h & (c.buckets - 1)
+    let i2 = ck_alt(c, i1, fp)
+    if ck_has(c, i1, fp) || ck_has(c, i2, fp) {
+        return true
+    }
+    return c.victim_fp == fp && (c.victim_bucket == i1 || c.victim_bucket == i2)
+}
+
+/// Remove one copy of an item by its 64-bit hash. Returns `false` when no matching fingerprint is found. Remove only items that were inserted: removing another item with the same fingerprint and buckets would remove that one. A removal from a full filter re-inserts the kept-aside fingerprint, which may make room again.
+pub fn cuckoo_remove_hash(c: &mut Cuckoo, h: i64) -> bool {
+    let fp = ck_fp(c, h)
+    let i1 = h & (c.buckets - 1)
+    let i2 = ck_alt(c, i1, fp)
+    var found = false
+    for side in 0..2 {
+        var b = i1
+        if side == 1 {
+            b = i2
+        }
+        if !found {
+            for j in 0..4 {
+                if !found && ck_get(c, b, j as i64) == fp {
+                    ck_set(c, b, j as i64, 0)
+                    found = true
+                }
+            }
+        }
+    }
+    if !found {
+        if c.victim_fp == fp && (c.victim_bucket == i1 || c.victim_bucket == i2) {
+            c.victim_fp = 0
+            c.count = c.count - 1
+            return true
+        }
+        return false
+    }
+    c.count = c.count - 1
+    if c.victim_fp != 0 {
+        let vfp = c.victim_fp
+        let vb = c.victim_bucket
+        c.victim_fp = 0
+        if !ck_try_put(c, vb, vfp) {
+            let alt = ck_alt(c, vb, vfp)
+            if !ck_try_put(c, alt, vfp) {
+                ck_place(c, vb, vfp)
+            }
+        }
+    }
+    return true
+}
+
+/// Insert a byte-string item; see `cuckoo_insert_hash`.
+pub fn cuckoo_insert(c: &mut Cuckoo, item: &[u8]) -> bool {
+    let h = hash_bytes(item, c.seed)
+    return cuckoo_insert_hash(c, h)
+}
+
+/// Insert an `i64` item; see `cuckoo_insert_hash`.
+pub fn cuckoo_insert_i64(c: &mut Cuckoo, item: i64) -> bool {
+    let h = hash_i64(item, c.seed)
+    return cuckoo_insert_hash(c, h)
+}
+
+/// Whether a byte-string item may be present.
+pub fn cuckoo_contains(c: &Cuckoo, item: &[u8]) -> bool {
+    return cuckoo_contains_hash(c, hash_bytes(item, c.seed))
+}
+
+/// Whether an `i64` item may be present.
+pub fn cuckoo_contains_i64(c: &Cuckoo, item: i64) -> bool {
+    return cuckoo_contains_hash(c, hash_i64(item, c.seed))
+}
+
+/// Remove one copy of a byte-string item; see `cuckoo_remove_hash`.
+pub fn cuckoo_remove(c: &mut Cuckoo, item: &[u8]) -> bool {
+    let h = hash_bytes(item, c.seed)
+    return cuckoo_remove_hash(c, h)
+}
+
+/// Remove one copy of an `i64` item; see `cuckoo_remove_hash`.
+pub fn cuckoo_remove_i64(c: &mut Cuckoo, item: i64) -> bool {
+    let h = hash_i64(item, c.seed)
+    return cuckoo_remove_hash(c, h)
+}
+
+/// The number of items stored.
+pub fn cuckoo_len(c: &Cuckoo) -> i64 {
+    return c.count
+}
+
+/// The number of fingerprint slots (4 per bucket).
+pub fn cuckoo_slot_count(c: &Cuckoo) -> i64 {
+    return c.buckets * 4
+}
+
+/// Items stored over slots.
+pub fn cuckoo_load_factor(c: &Cuckoo) -> f64 {
+    return (c.count as f64) / ((c.buckets * 4) as f64)
+}
+
+/// Whether the filter is full: an insert failed to find room and one fingerprint is kept aside. Inserts return `false` until something is removed.
+pub fn cuckoo_is_full(c: &Cuckoo) -> bool {
+    return c.victim_fp != 0
+}
+
+/// Remove every item.
+pub fn cuckoo_clear(c: &mut Cuckoo) {
+    for i in 0..len(c.slots) {
+        c.slots[i] = 0
+    }
+    c.count = 0
+    c.victim_fp = 0
+    c.victim_bucket = 0
+}
+
+/// The bytes of storage the filter holds: two per slot.
+pub fn cuckoo_memory_bytes(c: &Cuckoo) -> i64 {
+    return len(c.slots) as i64
+}
+
+/// Encode the filter (kind 'K', version 1).
+pub fn cuckoo_to_bytes(c: &Cuckoo) -> bytes {
+    var out = frame_start('K', 1)
+    put_i64(&mut out, c.buckets)
+    put_i32(&mut out, c.fp_bits)
+    put_i64(&mut out, c.seed)
+    put_i64(&mut out, c.count)
+    put_i32(&mut out, c.victim_fp)
+    put_i64(&mut out, c.victim_bucket)
+    put_i64(&mut out, c.rng)
+    put_i32(&mut out, c.max_kicks)
+    std::append_bytes(&mut out, &c.slots)
+    frame_finish(&mut out)
+    return out
+}
+
+/// Decode a filter written by `cuckoo_to_bytes`. Checks the sizes, that every fingerprint fits in `fp_bits`, and that the item count equals the number of stored fingerprints.
+pub fn cuckoo_from_bytes(data: &[u8]) -> Result<Cuckoo, DoloError> {
+    var r = frame_open(data, 'K', 1)?
+    let buckets = get_i64(&mut r, data)
+    let fp_bits = get_i32(&mut r, data)
+    let seed = get_i64(&mut r, data)
+    let count = get_i64(&mut r, data)
+    let victim_fp = get_i32(&mut r, data)
+    let victim_bucket = get_i64(&mut r, data)
+    let rng = get_i64(&mut r, data)
+    let max_kicks = get_i32(&mut r, data)
+    if !r.ok {
+        return Result::Err(DoloError::Truncated)
+    }
+    if buckets < 1 || buckets > 268435456 || (buckets & (buckets - 1)) != 0 || fp_bits < 4 || fp_bits > 16 {
+        return Result::Err(DoloError::Corrupt)
+    }
+    if victim_fp < 0 || victim_fp >= (1 << fp_bits) || victim_bucket < 0 || victim_bucket >= buckets || max_kicks < 0 || max_kicks > 100000 {
+        return Result::Err(DoloError::Corrupt)
+    }
+    if !can_read(&r, buckets * 8, 1) {
+        return Result::Err(DoloError::Corrupt)
+    }
+    var slots: bytes = seq_new()
+    let n = (buckets * 8) as i32
+    std::append_byte_slice(&mut slots, data[r.pos:r.pos + n])
+    r.pos = r.pos + n
+    if !frame_done(&r) {
+        return Result::Err(frame_error(&r))
+    }
+    let c = Cuckoo { slots: slots, buckets: buckets, fp_bits: fp_bits, seed: seed, count: count, victim_fp: victim_fp, victim_bucket: victim_bucket, rng: rng, max_kicks: max_kicks }
+    var stored: i64 = 0
+    for b in 0..buckets {
+        for j in 0..4 {
+            let f = ck_get(&c, b, j as i64)
+            if f >= (1 << fp_bits) {
+                return Result::Err(DoloError::Corrupt)
+            }
+            if f != 0 {
+                stored = stored + 1
+            }
+        }
+    }
+    if victim_fp != 0 {
+        stored = stored + 1
+    }
+    if stored != count {
+        return Result::Err(DoloError::Corrupt)
+    }
+    return Result::Ok(c)
+}
+
+// ===========================================================================
+// XOR filter
+// ===========================================================================
+
+/// A static XOR filter (Graf and Lemire, 2020): built once from a set of keys, then read-only. About 1.23 slots of `fp_bits` (8 or 16) bits per key, false-positive rate 2^-fp_bits (0.39% or 0.0015%). `seed` hashes byte-string items to keys; `hash_seed` is the seed the construction settled on.
+pub struct Xor {
+    fps: bytes,
+    block: i64,
+    fp_bits: i32,
+    seed: i64,
+    hash_seed: i64,
+    keys: i64,
+}
+
+fn xor_reduce(h: i64, n: i64) -> i64 {
+    return lsr((h & 4294967295) * n, 32)
+}
+
+fn xor_pos(h: i64, which: i32, block: i64) -> i64 {
+    if which == 0 {
+        return xor_reduce(h, block)
+    }
+    if which == 1 {
+        return xor_reduce(rotl(h, 21), block) + block
+    }
+    return xor_reduce(rotl(h, 42), block) + 2 * block
+}
+
+fn xor_fingerprint(h: i64, fp_bits: i32) -> i32 {
+    let f = h ^ lsr(h, 32)
+    let one: i64 = 1
+    return (f & ((one << (fp_bits as i64)) - 1)) as i32
+}
+
+fn xor_get(f: &Xor, slot: i64) -> i32 {
+    if f.fp_bits == 8 {
+        return f.fps[slot] as i32
+    }
+    let p = (slot * 2) as i32
+    return (f.fps[p] as i32) | ((f.fps[p + 1] as i32) << 8)
+}
+
+/// Build an XOR filter from `i64` keys (duplicates are allowed and count once) with `fp_bits` 8 or 16. Construction peels a random 3-hypergraph; when peeling fails it retries with a new hash seed, up to 100 times, which in practice never runs out (each attempt succeeds with probability above 0.85 for more than a few thousand keys, and the key count is padded by 32 slots so that small sets succeed too). `BuildFailed` if every attempt fails; `InvalidArgument` for another `fp_bits` or more than 2^28 keys. Time and memory are linear in the number of keys.
+pub fn xor_build(keys: &[i64], fp_bits: i32, seed: i64) -> Result<Xor, DoloError> {
+    if fp_bits != 8 && fp_bits != 16 {
+        return Result::Err(DoloError::InvalidArgument)
+    }
+    if len(keys) > 268435456 {
+        return Result::Err(DoloError::InvalidArgument)
+    }
+    var sorted: [i64] = seq_new()
+    for k in keys {
+        push(sorted, k)
+    }
+    std::sort_i64(&mut sorted)
+    var uniq: [i64] = seq_new()
+    for i in 0..len(sorted) {
+        if i == 0 || sorted[i] != sorted[i - 1] {
+            push(uniq, sorted[i])
+        }
+    }
+    let n = len(uniq) as i64
+    let cap0 = 32 + (std::ceil(1.23 * (n as f64)) as i64)
+    let block = cap0 / 3
+    let cap = block * 3
+    var hs = mix64(seed ^ 6148914691236517205)
+    for attempt in 0..100 {
+        hs = mix64(hs + golden())
+        var counts: [i32] = seq_new()
+        var masks: [i64] = seq_new()
+        for i in 0..cap {
+            push(counts, 0)
+            push(masks, 0)
+        }
+        for key in uniq {
+            let h = mix64(key + hs)
+            for w in 0..3 {
+                let p = xor_pos(h, w, block)
+                counts[p] = counts[p] + 1
+                masks[p] = masks[p] ^ h
+            }
+        }
+        var queue: [i64] = seq_new()
+        for i in 0..cap {
+            if counts[i] == 1 {
+                push(queue, i)
+            }
+        }
+        var stack_h: [i64] = seq_new()
+        var stack_p: [i64] = seq_new()
+        var qi = 0
+        while qi < len(queue) {
+            let p = queue[qi]
+            qi += 1
+            if counts[p] == 1 {
+                let h = masks[p]
+                push(stack_h, h)
+                push(stack_p, p)
+                for w in 0..3 {
+                    let q = xor_pos(h, w, block)
+                    counts[q] = counts[q] - 1
+                    masks[q] = masks[q] ^ h
+                    if counts[q] == 1 {
+                        push(queue, q)
+                    }
+                }
+            }
+        }
+        if (len(stack_h) as i64) == n {
+            var fps: [i32] = seq_new()
+            for i in 0..cap {
+                push(fps, 0)
+            }
+            var si = len(stack_h) - 1
+            while si >= 0 {
+                let h = stack_h[si]
+                let p = stack_p[si]
+                var f = xor_fingerprint(h, fp_bits)
+                for w in 0..3 {
+                    let q = xor_pos(h, w, block)
+                    if q != p {
+                        f = f ^ fps[q]
+                    }
+                }
+                fps[p] = f
+                si -= 1
+            }
+            var packed: bytes = seq_new()
+            for f in fps {
+                push(packed, (f & 255) as u8)
+                if fp_bits == 16 {
+                    push(packed, ((f >> 8) & 255) as u8)
+                }
+            }
+            return Result::Ok(Xor { fps: packed, block: block, fp_bits: fp_bits, seed: seed, hash_seed: hs, keys: n })
+        }
+    }
+    return Result::Err(DoloError::BuildFailed)
+}
+
+/// Build an XOR filter from byte-string items: each is hashed with `hash_bytes(item, seed)` and the hashes are passed to `xor_build`.
+pub fn xor_build_bytes(items: &[bytes], fp_bits: i32, seed: i64) -> Result<Xor, DoloError> {
+    var keys: [i64] = seq_new()
+    for it in &items {
+        push(keys, hash_bytes(it, seed))
+    }
+    return xor_build(&keys, fp_bits, seed)
+}
+
+/// Whether `key` may be one of the keys the filter was built from: always `true` for those, `true` for others with probability 2^-fp_bits.
+pub fn xor_contains_i64(f: &Xor, key: i64) -> bool {
+    let h = mix64(key + f.hash_seed)
+    let v = xor_get(f, xor_pos(h, 0, f.block)) ^ xor_get(f, xor_pos(h, 1, f.block)) ^ xor_get(f, xor_pos(h, 2, f.block))
+    return v == xor_fingerprint(h, f.fp_bits)
+}
+
+/// Whether a byte-string item may be one the filter was built from (with `xor_build_bytes` and the same seed).
+pub fn xor_contains(f: &Xor, item: &[u8]) -> bool {
+    return xor_contains_i64(f, hash_bytes(item, f.seed))
+}
+
+/// The number of distinct keys the filter was built from.
+pub fn xor_len(f: &Xor) -> i64 {
+    return f.keys
+}
+
+/// The bytes of storage: one or two per slot, about 1.23 slots per key plus 32.
+pub fn xor_memory_bytes(f: &Xor) -> i64 {
+    return len(f.fps) as i64
+}
+
+/// Encode the filter (kind 'X', version 1).
+pub fn xor_to_bytes(f: &Xor) -> bytes {
+    var out = frame_start('X', 1)
+    put_i64(&mut out, f.block)
+    put_i32(&mut out, f.fp_bits)
+    put_i64(&mut out, f.seed)
+    put_i64(&mut out, f.hash_seed)
+    put_i64(&mut out, f.keys)
+    std::append_bytes(&mut out, &f.fps)
+    frame_finish(&mut out)
+    return out
+}
+
+/// Decode a filter written by `xor_to_bytes`.
+pub fn xor_from_bytes(data: &[u8]) -> Result<Xor, DoloError> {
+    var r = frame_open(data, 'X', 1)?
+    let block = get_i64(&mut r, data)
+    let fp_bits = get_i32(&mut r, data)
+    let seed = get_i64(&mut r, data)
+    let hash_seed = get_i64(&mut r, data)
+    let keys = get_i64(&mut r, data)
+    if !r.ok {
+        return Result::Err(DoloError::Truncated)
+    }
+    if block < 10 || block > 357913941 || (fp_bits != 8 && fp_bits != 16) || keys < 0 || keys > 268435456 {
+        return Result::Err(DoloError::Corrupt)
+    }
+    let width = (fp_bits / 8) as i64
+    let n = block * 3 * width
+    if keys > block * 3 || !can_read(&r, n, 1) {
+        return Result::Err(DoloError::Corrupt)
+    }
+    var fps: bytes = seq_new()
+    let ni = n as i32
+    std::append_byte_slice(&mut fps, data[r.pos:r.pos + ni])
+    r.pos = r.pos + ni
+    if !frame_done(&r) {
+        return Result::Err(frame_error(&r))
+    }
+    return Result::Ok(Xor { fps: fps, block: block, fp_bits: fp_bits, seed: seed, hash_seed: hash_seed, keys: keys })
+}
+
+// ===========================================================================
+// HyperLogLog
+// ===========================================================================
+
+/// A HyperLogLog distinct-count sketch with 2^p registers (p from 4 to 18) over 64-bit xxHash64 values. It starts sparse, as HyperLogLog++ does: a sorted list of (register, rank) pairs at precision 25 (`sparse`, with recent additions in `pending`), which is exact-ish for small counts and costs nothing for registers never touched. When the list would outgrow the dense form (2^p / 4 entries) it is converted to `registers`, one byte per register. The estimate is Ertl's improved estimator (2017) with Flajolet's finite-m constant alpha_m, which is close to unbiased over the whole range of counts without HyperLogLog++'s empirical bias tables; its relative standard error is about 1.04 / sqrt(2^p).
+pub struct Hll {
+    p: i32,
+    seed: i64,
+    registers: bytes,
+    sparse: [i32],
+    pending: [i32],
+    dense: bool,
+}
+
+/// The relative standard error HyperLogLog theory gives for precision `p`: 1.04 / sqrt(2^p) (0.81% for p = 14).
+pub fn hll_standard_error(p: i32) -> f64 {
+    if p < 0 || p > 62 {
+        return 0.0
+    }
+    let one: i64 = 1
+    return 1.04 / std::sqrt((one << (p as i64)) as f64)
+}
+
+/// An empty sketch with 2^p registers. `InvalidArgument` unless 4 <= p <= 18.
+pub fn hll_new(p: i32, seed: i64) -> Result<Hll, DoloError> {
+    if p < 4 || p > 18 {
+        return Result::Err(DoloError::InvalidArgument)
+    }
+    return Result::Ok(Hll { p: p, seed: seed, registers: seq_new(), sparse: seq_new(), pending: seq_new(), dense: false })
+}
+
+fn hll_m(h: &Hll) -> i64 {
+    let one: i64 = 1
+    return one << (h.p as i64)
+}
+
+fn hll_sparse_limit(h: &Hll) -> i32 {
+    return (hll_m(h) / 4) as i32
+}
+
+fn hll_pending_limit(h: &Hll) -> i32 {
+    let l = (hll_m(h) / 16) as i32
+    if l < 16 {
+        return 16
+    }
+    return l
+}
+
+fn hll_sparse_entry(x: i64) -> i32 {
+    let idx = lsr(x, 39)
+    let rest = x << 25
+    var rho = nlz(rest) + 1
+    if rho > 40 {
+        rho = 40
+    }
+    return ((idx << 6) as i32) | rho
+}
+
+// Merge a sorted unique list with unsorted entries: sorted, one entry per
+// index, keeping the largest rank.
+fn hll_merge_entries(base: &[i32], extra: &[i32]) -> [i32] {
+    var more: [i32] = seq_new()
+    for e in extra {
+        push(more, e)
+    }
+    std::sort_i32(&mut more)
+    var out: [i32] = seq_new()
+    var i = 0
+    var j = 0
+    while i < len(base) || j < len(more) {
+        var e = 0
+        if j >= len(more) || (i < len(base) && base[i] <= more[j]) {
+            e = base[i]
+            i += 1
+        } else {
+            e = more[j]
+            j += 1
+        }
+        let n = len(out)
+        if n > 0 && (out[n - 1] >> 6) == (e >> 6) {
+            if e > out[n - 1] {
+                out[n - 1] = e
+            }
+        } else {
+            push(out, e)
+        }
+    }
+    return out
+}
+
+// Apply one sparse entry to dense registers of precision p.
+fn hll_apply_entry(regs: &mut bytes, p: i32, e: i32) {
+    let idx25 = (e >> 6) as i64
+    let r1 = e & 63
+    let shift = (25 - p) as i64
+    let one: i64 = 1
+    let idx = (idx25 >> shift) as i32
+    let low = idx25 & ((one << shift) - 1)
+    var rho = 0
+    if low != 0 {
+        rho = nlz(low) - (64 - (25 - p)) + 1
+    } else {
+        rho = (25 - p) + r1
+    }
+    if (regs[idx] as i32) < rho {
+        regs[idx] = rho as u8
+    }
+}
+
+fn hll_flush(h: &mut Hll) {
+    if h.dense || len(h.pending) == 0 {
+        return
+    }
+    let merged = hll_merge_entries(&h.sparse, &h.pending)
+    h.sparse = merged
+    h.pending = seq_new()
+    if len(h.sparse) > hll_sparse_limit(h) {
+        hll_to_dense(h)
+    }
+}
+
+fn hll_to_dense(h: &mut Hll) {
+    if h.dense {
+        return
+    }
+    var regs: bytes = seq_new()
+    for i in 0..hll_m(h) {
+        push(regs, 0)
+    }
+    for e in h.sparse {
+        hll_apply_entry(&mut regs, h.p, e)
+    }
+    for e in h.pending {
+        hll_apply_entry(&mut regs, h.p, e)
+    }
+    h.registers = regs
+    h.sparse = seq_new()
+    h.pending = seq_new()
+    h.dense = true
+}
+
+/// Add an item given by its 64-bit hash. The hash must be uniformly distributed (any good 64-bit hash is).
+pub fn hll_add_hash(h: &mut Hll, x: i64) {
+    if h.dense {
+        let idx = lsr(x, (64 - h.p) as i64) as i32
+        let w = x << (h.p as i64)
+        var rho = nlz(w) + 1
+        if rho > 65 - h.p {
+            rho = 65 - h.p
+        }
+        if (h.registers[idx] as i32) < rho {
+            h.registers[idx] = rho as u8
+        }
+        return
+    }
+    push(h.pending, hll_sparse_entry(x))
+    if len(h.pending) >= hll_pending_limit(h) {
+        hll_flush(h)
+    }
+}
+
+/// Add a byte-string item.
+pub fn hll_add(h: &mut Hll, item: &[u8]) {
+    let x = hash_bytes(item, h.seed)
+    hll_add_hash(h, x)
+}
+
+/// Add an `i64` item.
+pub fn hll_add_i64(h: &mut Hll, item: i64) {
+    let x = hash_i64(item, h.seed)
+    hll_add_hash(h, x)
+}
+
+// sigma and tau from Ertl, "New cardinality estimation algorithms for
+// HyperLogLog sketches" (2017), algorithm 6.
+fn ertl_sigma(x0: f64) -> f64 {
+    if x0 >= 1.0 {
+        return pos_inf()
+    }
+    var x = x0
+    var y = 1.0
+    var z = x
+    while true {
+        x = x * x
+        let zp = z
+        z = z + x * y
+        y = y + y
+        if z == zp {
+            break
+        }
+    }
+    return z
+}
+
+fn ertl_tau(x0: f64) -> f64 {
+    if x0 <= 0.0 || x0 >= 1.0 {
+        return 0.0
+    }
+    var x = x0
+    var y = 1.0
+    var z = 1.0 - x
+    while true {
+        x = std::sqrt(x)
+        let zp = z
+        y = y * 0.5
+        z = z - (1.0 - x) * (1.0 - x) * y
+        if z == zp {
+            break
+        }
+    }
+    return z / 3.0
+}
+
+// counts[k] = the number of registers equal to k, for k in 0..q + 1.
+fn ertl_estimate(counts: &[i64], m: f64, q: i32) -> f64 {
+    var z = m * ertl_tau((m - (counts[q + 1] as f64)) / m)
+    var k = q
+    while k >= 1 {
+        z = (z + (counts[k] as f64)) * 0.5
+        k -= 1
+    }
+    z = z + m * ertl_sigma((counts[0] as f64) / m)
+    if !is_finite(z) {
+        return 0.0
+    }
+    // alpha_m = alpha_inf / (1 + 1.079 / m) (Flajolet et al.) removes a
+    // bias of about 1.08 / m that Ertl's estimator, which uses alpha_inf,
+    // shows for few registers (+7% at p = 4, +0.4% at p = 8).
+    return 0.5 / ln2() * m * m / z / (1.0 + 1.079 / m)
+}
+
+/// The estimated number of distinct items added.
+pub fn hll_estimate(h: &Hll) -> f64 {
+    var counts: [i64] = seq_new()
+    if h.dense {
+        let q = 64 - h.p
+        for i in 0..q + 2 {
+            push(counts, 0)
+        }
+        for r in h.registers {
+            counts[r] = counts[r] + 1
+        }
+        return ertl_estimate(&counts, hll_m(h) as f64, q)
+    }
+    let entries = hll_merge_entries(&h.sparse, &h.pending)
+    for i in 0..41 {
+        push(counts, 0)
+    }
+    for e in entries {
+        let r = e & 63
+        counts[r] = counts[r] + 1
+    }
+    counts[0] = 33554432 - (len(entries) as i64)
+    return ertl_estimate(&counts, 33554432.0, 39)
+}
+
+/// `hll_estimate` rounded to the nearest integer.
+pub fn hll_count(h: &Hll) -> i64 {
+    let e = hll_estimate(h)
+    if e >= 9.0e18 {
+        return max_i64()
+    }
+    return std::round(e) as i64
+}
+
+/// Whether the sketch is still in its sparse form.
+pub fn hll_is_sparse(h: &Hll) -> bool {
+    return !h.dense
+}
+
+/// Whether two sketches have the same precision and seed, so that they can be merged.
+pub fn hll_compatible(a: &Hll, b: &Hll) -> bool {
+    return a.p == b.p && a.seed == b.seed
+}
+
+/// Make `a` count the union of what `a` and `b` counted. Returns `false`, changing nothing, when they are not compatible.
+pub fn hll_merge(a: &mut Hll, b: &Hll) -> bool {
+    if !hll_compatible(a, b) {
+        return false
+    }
+    if !a.dense && !b.dense {
+        for e in b.sparse {
+            push(a.pending, e)
+        }
+        for e in b.pending {
+            push(a.pending, e)
+        }
+        hll_flush(a)
+        return true
+    }
+    hll_to_dense(a)
+    if b.dense {
+        for i in 0..len(a.registers) {
+            if b.registers[i] > a.registers[i] {
+                a.registers[i] = b.registers[i]
+            }
+        }
+    } else {
+        let p = a.p
+        for e in b.sparse {
+            hll_apply_entry(&mut a.registers, p, e)
+        }
+        for e in b.pending {
+            hll_apply_entry(&mut a.registers, p, e)
+        }
+    }
+    return true
+}
+
+/// Forget every item, returning to the empty sparse form.
+pub fn hll_clear(h: &mut Hll) {
+    h.registers = seq_new()
+    h.sparse = seq_new()
+    h.pending = seq_new()
+    h.dense = false
+}
+
+/// The bytes of storage held: one per register when dense, four per sparse entry otherwise.
+pub fn hll_memory_bytes(h: &Hll) -> i64 {
+    return (len(h.registers) as i64) + seq_i32_bytes(&h.sparse) + seq_i32_bytes(&h.pending)
+}
+
+/// Encode the sketch (kind 'H', version 1): the registers, or the sparse entries (sorted, one per register).
+pub fn hll_to_bytes(h: &Hll) -> bytes {
+    var out = frame_start('H', 1)
+    put_u8(&mut out, h.p)
+    put_i64(&mut out, h.seed)
+    put_bool(&mut out, h.dense)
+    if h.dense {
+        std::append_bytes(&mut out, &h.registers)
+    } else {
+        let entries = hll_merge_entries(&h.sparse, &h.pending)
+        put_i32(&mut out, len(entries))
+        for e in entries {
+            put_i32(&mut out, e)
+        }
+    }
+    frame_finish(&mut out)
+    return out
+}
+
+/// Decode a sketch written by `hll_to_bytes`. Checks every register against its largest possible rank and that sparse entries are sorted, distinct and in range.
+pub fn hll_from_bytes(data: &[u8]) -> Result<Hll, DoloError> {
+    var r = frame_open(data, 'H', 1)?
+    let p = get_u8(&mut r, data)
+    let seed = get_i64(&mut r, data)
+    let dense = get_bool(&mut r, data)
+    if !r.ok {
+        return Result::Err(DoloError::Truncated)
+    }
+    if p < 4 || p > 18 {
+        return Result::Err(DoloError::Corrupt)
+    }
+    var h = Hll { p: p, seed: seed, registers: seq_new(), sparse: seq_new(), pending: seq_new(), dense: dense }
+    if dense {
+        let m = hll_m(&h)
+        if !can_read(&r, m, 1) {
+            return Result::Err(DoloError::Corrupt)
+        }
+        let mi = m as i32
+        std::append_byte_slice(&mut h.registers, data[r.pos:r.pos + mi])
+        r.pos = r.pos + mi
+        for v in h.registers {
+            if (v as i32) > 65 - p {
+                return Result::Err(DoloError::Corrupt)
+            }
+        }
+    } else {
+        let n = get_i32(&mut r, data)
+        if !can_read(&r, n as i64, 4) || n > 33554432 {
+            return Result::Err(DoloError::Corrupt)
+        }
+        var prev = -1
+        for i in 0..n {
+            let e = get_i32(&mut r, data)
+            let rho = e & 63
+            if e < 0 || rho < 1 || rho > 40 || (e >> 6) <= prev {
+                return Result::Err(DoloError::Corrupt)
+            }
+            prev = e >> 6
+            push(h.sparse, e)
+        }
+    }
+    if !frame_done(&r) {
+        return Result::Err(frame_error(&r))
+    }
+    return Result::Ok(h)
+}
+
+// ===========================================================================
+// MinHash
+// ===========================================================================
+
+/// A MinHash signature of a set: for each of `k` hash functions, the smallest hash value (unsigned) over the set's items. Two signatures agree in each position with probability equal to the Jaccard similarity of the sets. The k hash functions are derived from one xxHash64 per item with the SplitMix64 finalizer, so adding an item costs one hash of the item plus k cheap mixes.
+pub struct MinHash {
+    mins: [i64],
+    seed: i64,
+}
+
+/// An empty signature with `k` hash functions (1 to 65536). The estimate's standard error is sqrt(J (1 - J) / k): at most 0.5 / sqrt(k), 1.6% for k = 1024. `InvalidArgument` otherwise.
+pub fn minhash_new(k: i32, seed: i64) -> Result<MinHash, DoloError> {
+    if k < 1 || k > 65536 {
+        return Result::Err(DoloError::InvalidArgument)
+    }
+    var mins: [i64] = seq_new()
+    for i in 0..k {
+        push(mins, -1)
+    }
+    return Result::Ok(MinHash { mins: mins, seed: seed })
+}
+
+/// Add an item given by its 64-bit hash.
+pub fn minhash_add_hash(m: &mut MinHash, h: i64) {
+    var c = h
+    for i in 0..len(m.mins) {
+        c = c + golden()
+        let v = mix64(c)
+        if ult(v, m.mins[i]) {
+            m.mins[i] = v
+        }
+    }
+}
+
+/// Add a byte-string item.
+pub fn minhash_add(m: &mut MinHash, item: &[u8]) {
+    let h = hash_bytes(item, m.seed)
+    minhash_add_hash(m, h)
+}
+
+/// Add an `i64` item.
+pub fn minhash_add_i64(m: &mut MinHash, item: i64) {
+    let h = hash_i64(item, m.seed)
+    minhash_add_hash(m, h)
+}
+
+/// The number of hash functions.
+pub fn minhash_k(m: &MinHash) -> i32 {
+    return len(m.mins)
+}
+
+/// Whether two signatures have the same `k` and seed.
+pub fn minhash_compatible(a: &MinHash, b: &MinHash) -> bool {
+    return len(a.mins) == len(b.mins) && a.seed == b.seed
+}
+
+/// The estimated Jaccard similarity |A ∩ B| / |A ∪ B| of the two sets: the share of positions where the signatures agree. Two empty signatures agree everywhere and give 1.0. `Incompatible` when `k` or the seed differ.
+pub fn minhash_jaccard(a: &MinHash, b: &MinHash) -> Result<f64, DoloError> {
+    if !minhash_compatible(a, b) {
+        return Result::Err(DoloError::Incompatible)
+    }
+    var same = 0
+    for i in 0..len(a.mins) {
+        if a.mins[i] == b.mins[i] {
+            same += 1
+        }
+    }
+    return Result::Ok((same as f64) / (len(a.mins) as f64))
+}
+
+/// Make `a` the signature of the union of the two sets (the position-wise minimum). Returns `false`, changing nothing, when they are not compatible.
+pub fn minhash_merge(a: &mut MinHash, b: &MinHash) -> bool {
+    if !minhash_compatible(a, b) {
+        return false
+    }
+    for i in 0..len(a.mins) {
+        if ult(b.mins[i], a.mins[i]) {
+            a.mins[i] = b.mins[i]
+        }
+    }
+    return true
+}
+
+/// The bytes of storage: 8 per hash function.
+pub fn minhash_memory_bytes(m: &MinHash) -> i64 {
+    return seq_i64_bytes(&m.mins)
+}
+
+/// Encode the signature (kind 'M', version 1).
+pub fn minhash_to_bytes(m: &MinHash) -> bytes {
+    var out = frame_start('M', 1)
+    put_i64(&mut out, m.seed)
+    put_i32(&mut out, len(m.mins))
+    for v in m.mins {
+        put_i64(&mut out, v)
+    }
+    frame_finish(&mut out)
+    return out
+}
+
+/// Decode a signature written by `minhash_to_bytes`.
+pub fn minhash_from_bytes(data: &[u8]) -> Result<MinHash, DoloError> {
+    var r = frame_open(data, 'M', 1)?
+    let seed = get_i64(&mut r, data)
+    let k = get_i32(&mut r, data)
+    if !r.ok {
+        return Result::Err(DoloError::Truncated)
+    }
+    if k < 1 || k > 65536 || !can_read(&r, k as i64, 8) {
+        return Result::Err(DoloError::Corrupt)
+    }
+    var mins: [i64] = seq_new()
+    for i in 0..k {
+        push(mins, get_i64(&mut r, data))
+    }
+    if !frame_done(&r) {
+        return Result::Err(frame_error(&r))
+    }
+    return Result::Ok(MinHash { mins: mins, seed: seed })
+}
+
+// ===========================================================================
+// Count-Min sketch
+// ===========================================================================
+
+/// A Count-Min sketch (Cormode and Muthukrishnan, 2005): `depth` rows of `width` counters; an item adds to one counter per row and its estimate is the smallest of them. Estimates never fall below the true count, and exceed it by more than epsilon * total with probability at most delta, where epsilon = e / width and delta = e^-depth. With `conservative` set, an add raises each of the item's counters only as far as needed (Estan and Varghese), which keeps every guarantee and usually shrinks the overestimate a lot; it cannot be undone, so there is no removal either way. Counters saturate at the `i64` maximum instead of wrapping.
+pub struct CountMin {
+    counts: [i64],
+    width: i64,
+    depth: i32,
+    seed: i64,
+    conservative: bool,
+    total: i64,
+}
+
+/// A sketch whose estimates exceed the truth by at most `epsilon` times the total count with probability at least 1 - `delta`: width ceil(e / epsilon), depth ceil(ln(1 / delta)). Both must be strictly between 0 and 1, and width times depth at most 2^28 counters; `InvalidArgument` otherwise.
+pub fn cms_new(epsilon: f64, delta: f64, conservative: bool, seed: i64) -> Result<CountMin, DoloError> {
+    if !(epsilon > 0.0 && epsilon < 1.0 && delta > 0.0 && delta < 1.0) {
+        return Result::Err(DoloError::InvalidArgument)
+    }
+    let w = std::ceil(2.718281828459045 / epsilon)
+    let d = std::ceil(-ln(delta))
+    if w > 268435456.0 || d > 64.0 {
+        return Result::Err(DoloError::InvalidArgument)
+    }
+    var di = d as i32
+    if di < 1 {
+        di = 1
+    }
+    return cms_with_size(w as i64, di, conservative, seed)
+}
+
+/// A sketch with exactly `width` counters per row and `depth` rows (1 to 64); width times depth at most 2^28.
+pub fn cms_with_size(width: i64, depth: i32, conservative: bool, seed: i64) -> Result<CountMin, DoloError> {
+    if width < 1 || depth < 1 || depth > 64 || width * (depth as i64) > 268435456 {
+        return Result::Err(DoloError::InvalidArgument)
+    }
+    var counts: [i64] = seq_new()
+    for i in 0..width * (depth as i64) {
+        push(counts, 0)
+    }
+    return Result::Ok(CountMin { counts: counts, width: width, depth: depth, seed: seed, conservative: conservative, total: 0 })
+}
+
+fn cms_min(c: &CountMin, h: i64) -> i64 {
+    var x = h
+    var y = second_hash(h)
+    var lo = max_i64()
+    for r in 0..c.depth {
+        let v = c.counts[(r as i64) * c.width + urem(x, c.width)]
+        if v < lo {
+            lo = v
+        }
+        x = x + y
+        y = y + (r as i64)
+    }
+    return lo
+}
+
+/// Add `count` occurrences of an item given by its 64-bit hash. Returns `false`, changing nothing, when `count` is negative.
+pub fn cms_add_hash(c: &mut CountMin, h: i64, count: i64) -> bool {
+    if count < 0 {
+        return false
+    }
+    var target: i64 = 0
+    if c.conservative {
+        target = sat_add(cms_min(c, h), count)
+    }
+    var x = h
+    var y = second_hash(h)
+    for r in 0..c.depth {
+        let idx = (r as i64) * c.width + urem(x, c.width)
+        let v = c.counts[idx]
+        if c.conservative {
+            if v < target {
+                c.counts[idx] = target
+            }
+        } else {
+            c.counts[idx] = sat_add(v, count)
+        }
+        x = x + y
+        y = y + (r as i64)
+    }
+    c.total = sat_add(c.total, count)
+    return true
+}
+
+/// Add `count` occurrences of a byte-string item; see `cms_add_hash`.
+pub fn cms_add(c: &mut CountMin, item: &[u8], count: i64) -> bool {
+    let h = hash_bytes(item, c.seed)
+    return cms_add_hash(c, h, count)
+}
+
+/// Add `count` occurrences of an `i64` item; see `cms_add_hash`.
+pub fn cms_add_i64(c: &mut CountMin, item: i64, count: i64) -> bool {
+    let h = hash_i64(item, c.seed)
+    return cms_add_hash(c, h, count)
+}
+
+/// The estimated count of a byte-string item: never below the true count.
+pub fn cms_estimate(c: &CountMin, item: &[u8]) -> i64 {
+    return cms_min(c, hash_bytes(item, c.seed))
+}
+
+/// The estimated count of an `i64` item.
+pub fn cms_estimate_i64(c: &CountMin, item: i64) -> i64 {
+    return cms_min(c, hash_i64(item, c.seed))
+}
+
+/// The estimated count of an item given by its 64-bit hash.
+pub fn cms_estimate_hash(c: &CountMin, h: i64) -> i64 {
+    return cms_min(c, h)
+}
+
+/// The total of all counts added.
+pub fn cms_total(c: &CountMin) -> i64 {
+    return c.total
+}
+
+/// epsilon = e / width: the overestimate bound as a share of the total.
+pub fn cms_epsilon(c: &CountMin) -> f64 {
+    return 2.718281828459045 / (c.width as f64)
+}
+
+/// delta = e^-depth: the probability that an estimate exceeds the bound.
+pub fn cms_delta(c: &CountMin) -> f64 {
+    return exp(-(c.depth as f64))
+}
+
+/// Whether two sketches have the same width, depth and seed.
+pub fn cms_compatible(a: &CountMin, b: &CountMin) -> bool {
+    return a.width == b.width && a.depth == b.depth && a.seed == b.seed
+}
+
+/// Add `b`'s counters into `a`, so that `a` counts both streams. The result is still never below the truth (for conservative sketches too). Returns `false`, changing nothing, when they are not compatible.
+pub fn cms_merge(a: &mut CountMin, b: &CountMin) -> bool {
+    if !cms_compatible(a, b) {
+        return false
+    }
+    for i in 0..len(a.counts) {
+        a.counts[i] = sat_add(a.counts[i], b.counts[i])
+    }
+    a.total = sat_add(a.total, b.total)
+    return true
+}
+
+/// Reset every counter to 0.
+pub fn cms_clear(c: &mut CountMin) {
+    for i in 0..len(c.counts) {
+        c.counts[i] = 0
+    }
+    c.total = 0
+}
+
+/// The bytes of storage: 8 per counter.
+pub fn cms_memory_bytes(c: &CountMin) -> i64 {
+    return seq_i64_bytes(&c.counts)
+}
+
+/// Encode the sketch (kind 'S', version 1).
+pub fn cms_to_bytes(c: &CountMin) -> bytes {
+    var out = frame_start('S', 1)
+    put_i64(&mut out, c.width)
+    put_i32(&mut out, c.depth)
+    put_i64(&mut out, c.seed)
+    put_bool(&mut out, c.conservative)
+    put_i64(&mut out, c.total)
+    for v in c.counts {
+        put_i64(&mut out, v)
+    }
+    frame_finish(&mut out)
+    return out
+}
+
+/// Decode a sketch written by `cms_to_bytes`. Checks that no counter is negative or above the total.
+pub fn cms_from_bytes(data: &[u8]) -> Result<CountMin, DoloError> {
+    var r = frame_open(data, 'S', 1)?
+    let width = get_i64(&mut r, data)
+    let depth = get_i32(&mut r, data)
+    let seed = get_i64(&mut r, data)
+    let conservative = get_bool(&mut r, data)
+    let total = get_i64(&mut r, data)
+    if !r.ok {
+        return Result::Err(DoloError::Truncated)
+    }
+    if width < 1 || depth < 1 || depth > 64 || width > 268435456 || width * (depth as i64) > 268435456 || total < 0 {
+        return Result::Err(DoloError::Corrupt)
+    }
+    let n = width * (depth as i64)
+    if !can_read(&r, n, 8) {
+        return Result::Err(DoloError::Corrupt)
+    }
+    var counts: [i64] = seq_new()
+    for i in 0..n {
+        let v = get_i64(&mut r, data)
+        if v < 0 || v > total {
+            return Result::Err(DoloError::Corrupt)
+        }
+        push(counts, v)
+    }
+    if !frame_done(&r) {
+        return Result::Err(frame_error(&r))
+    }
+    return Result::Ok(CountMin { counts: counts, width: width, depth: depth, seed: seed, conservative: conservative, total: total })
+}
+
+// ===========================================================================
+// Space-Saving top-k
+// ===========================================================================
+
+/// The Space-Saving heavy-hitters summary (Metwally, Agrawal and El Abbadi, 2005): at most `capacity` monitored items with counts. A new item, when the summary is full, takes over the slot of the item with the smallest count and inherits that count as its error. Slot `i` holds `keys[i]`, `counts[i]` (never below the item's true count) and `errors[i]` (`counts[i] - errors[i]` is never above it). Every item whose true count exceeds total / capacity is monitored. A hash table finds an item's slot and a min-heap finds the smallest count, so an add is O(log capacity).
+pub struct TopK {
+    keys: [bytes],
+    counts: [i64],
+    errors: [i64],
+    hashes: [i64],
+    heap: [i32],
+    pos: [i32],
+    table: [i32],
+    capacity: i32,
+    seed: i64,
+    total: i64,
+}
+
+/// An empty summary that monitors at most `capacity` items (1 to 2^24). `InvalidArgument` otherwise.
+pub fn topk_new(capacity: i32, seed: i64) -> Result<TopK, DoloError> {
+    if capacity < 1 || capacity > 16777216 {
+        return Result::Err(DoloError::InvalidArgument)
+    }
+    var t = TopK { keys: seq_new(), counts: seq_new(), errors: seq_new(), hashes: seq_new(), heap: seq_new(), pos: seq_new(), table: seq_new(), capacity: capacity, seed: seed, total: 0 }
+    var ts = pow2_at_least((capacity as i64) * 2)
+    if ts < 4 {
+        ts = 4
+    }
+    for i in 0..ts {
+        push(t.table, -1)
+    }
+    return Result::Ok(t)
+}
+
+fn tk_mask(t: &TopK) -> i64 {
+    return (len(t.table) - 1) as i64
+}
+
+// The table position holding `key`, or -1.
+fn tk_find(t: &TopK, key: &[u8], h: i64) -> i32 {
+    let mask = tk_mask(t)
+    var i = h & mask
+    while true {
+        let s = t.table[i]
+        if s < 0 {
+            return -1
+        }
+        if t.hashes[s] == h {
+            let k = &t.keys[s]
+            if std::bytes_eq(k, key) {
+                return i as i32
+            }
+        }
+        i = (i + 1) & mask
+    }
+    return -1
+}
+
+fn tk_table_insert(t: &mut TopK, slot: i32) {
+    let mask = tk_mask(t)
+    var i = t.hashes[slot] & mask
+    while t.table[i] >= 0 {
+        i = (i + 1) & mask
+    }
+    t.table[i] = slot
+}
+
+// Remove the entry at table position i, closing the gap (linear probing).
+fn tk_table_delete(t: &mut TopK, at: i32) {
+    let mask = tk_mask(t)
+    var i = at as i64
+    t.table[i] = -1
+    var j = i
+    while true {
+        j = (j + 1) & mask
+        let s = t.table[j]
+        if s < 0 {
+            return
+        }
+        let home = t.hashes[s] & mask
+        // Move s back into the gap unless its home lies cyclically in (i, j].
+        var stays = false
+        if i <= j {
+            stays = home > i && home <= j
+        } else {
+            stays = home > i || home <= j
+        }
+        if !stays {
+            t.table[i] = s
+            t.table[j] = -1
+            i = j
+        }
+    }
+}
+
+fn tk_less(t: &TopK, a: i32, b: i32) -> bool {
+    return t.counts[a] < t.counts[b]
+}
+
+fn tk_swap(t: &mut TopK, i: i32, j: i32) {
+    let a = t.heap[i]
+    let b = t.heap[j]
+    t.heap[i] = b
+    t.heap[j] = a
+    t.pos[b] = i
+    t.pos[a] = j
+}
+
+fn tk_sift_down(t: &mut TopK, start: i32) {
+    var i = start
+    let n = len(t.heap)
+    while true {
+        let l = 2 * i + 1
+        if l >= n {
+            return
+        }
+        var c = l
+        if l + 1 < n && tk_less(t, t.heap[l + 1], t.heap[l]) {
+            c = l + 1
+        }
+        if tk_less(t, t.heap[c], t.heap[i]) {
+            tk_swap(t, i, c)
+            i = c
+        } else {
+            return
+        }
+    }
+}
+
+fn tk_sift_up(t: &mut TopK, start: i32) {
+    var i = start
+    while i > 0 {
+        let parent = (i - 1) / 2
+        if tk_less(t, t.heap[i], t.heap[parent]) {
+            tk_swap(t, i, parent)
+            i = parent
+        } else {
+            return
+        }
+    }
+}
+
+/// Count `count` occurrences (at least 1) of a byte-string item. Returns `false`, changing nothing, when `count` is below 1.
+pub fn topk_add(t: &mut TopK, item: &[u8], count: i64) -> bool {
+    if count < 1 {
+        return false
+    }
+    let h = hash_bytes(item, t.seed)
+    t.total = sat_add(t.total, count)
+    let at = tk_find(t, item, h)
+    if at >= 0 {
+        let s = t.table[at]
+        t.counts[s] = sat_add(t.counts[s], count)
+        let p = t.pos[s]
+        tk_sift_down(t, p)
+        return true
+    }
+    if len(t.keys) < t.capacity {
+        let s = len(t.keys)
+        push(t.keys, std::clone_bytes(item))
+        push(t.counts, count)
+        push(t.errors, 0)
+        push(t.hashes, h)
+        push(t.pos, len(t.heap))
+        push(t.heap, s)
+        tk_table_insert(t, s)
+        let p = t.pos[s]
+        tk_sift_up(t, p)
+        return true
+    }
+    // Replace the item with the smallest count.
+    let s = t.heap[0]
+    let old_at = tk_find_slot(t, s)
+    tk_table_delete(t, old_at)
+    t.keys[s] = std::clone_bytes(item)
+    t.hashes[s] = h
+    t.errors[s] = t.counts[s]
+    t.counts[s] = sat_add(t.counts[s], count)
+    tk_table_insert(t, s)
+    tk_sift_down(t, 0)
+    return true
+}
+
+// The table position of slot s (which must be in the table).
+fn tk_find_slot(t: &TopK, s: i32) -> i32 {
+    let mask = tk_mask(t)
+    var i = t.hashes[s] & mask
+    while t.table[i] != s {
+        i = (i + 1) & mask
+    }
+    return i as i32
+}
+
+fn le_bytes(x: i64) -> bytes {
+    var b: bytes = seq_new()
+    put_i64(&mut b, x)
+    return b
+}
+
+/// Count `count` occurrences of an `i64` item, stored as its 8 little-endian bytes (read it back with `topk_key_i64`).
+pub fn topk_add_i64(t: &mut TopK, item: i64, count: i64) -> bool {
+    let b = le_bytes(item)
+    return topk_add(t, &b, count)
+}
+
+/// The slot of a byte-string item, or -1 when it is not monitored.
+pub fn topk_index(t: &TopK, item: &[u8]) -> i32 {
+    let at = tk_find(t, item, hash_bytes(item, t.seed))
+    if at < 0 {
+        return -1
+    }
+    return t.table[at]
+}
+
+/// The slot of an `i64` item, or -1 when it is not monitored.
+pub fn topk_index_i64(t: &TopK, item: i64) -> i32 {
+    let b = le_bytes(item)
+    return topk_index(t, &b)
+}
+
+/// The counted occurrences of a byte-string item: an upper bound on its true count when it is monitored, and 0 when it is not (its true count is then at most `topk_min_count`).
+pub fn topk_count(t: &TopK, item: &[u8]) -> i64 {
+    let s = topk_index(t, item)
+    if s < 0 {
+        return 0
+    }
+    return t.counts[s]
+}
+
+/// The `i64` item in slot `slot` (stored by `topk_add_i64`), or 0 when the slot is out of range or does not hold 8 bytes.
+pub fn topk_key_i64(t: &TopK, slot: i32) -> i64 {
+    if slot < 0 || slot >= len(t.keys) {
+        return 0
+    }
+    let k = &t.keys[slot]
+    if len(k) != 8 {
+        return 0
+    }
+    return read64(k, 0)
+}
+
+/// The number of monitored items.
+pub fn topk_len(t: &TopK) -> i32 {
+    return len(t.keys)
+}
+
+/// The total of all counts added.
+pub fn topk_total(t: &TopK) -> i64 {
+    return t.total
+}
+
+/// The smallest monitored count when the summary is full (an upper bound on the true count of every unmonitored item), else 0.
+pub fn topk_min_count(t: &TopK) -> i64 {
+    if len(t.keys) < t.capacity || len(t.heap) == 0 {
+        return 0
+    }
+    return t.counts[t.heap[0]]
+}
+
+/// The slots of the `n` largest counts, largest first (ties in slot order). `n` larger than the number monitored gives them all.
+pub fn topk_top(t: &TopK, n: i32) -> [i32] {
+    var order = std::index_order(len(t.keys))
+    std::sort_order_by_i64(&mut order, &t.counts, true)
+    var out: [i32] = seq_new()
+    for i in 0..len(order) {
+        if i < n {
+            push(out, order[i])
+        }
+    }
+    return out
+}
+
+/// Whether slot `slot` is certainly among the true top `n`: its guaranteed count (`counts - errors`) is at least the count of the item ranked `n + 1`. Out-of-range arguments give `false`.
+pub fn topk_is_guaranteed(t: &TopK, slot: i32, n: i32) -> bool {
+    if slot < 0 || slot >= len(t.keys) || n < 1 {
+        return false
+    }
+    let top = topk_top(t, n + 1)
+    var rank = -1
+    for i in 0..len(top) {
+        if top[i] == slot {
+            rank = i
+        }
+    }
+    if rank < 0 || rank >= n {
+        return false
+    }
+    var next: i64 = 0
+    if len(top) > n {
+        next = t.counts[top[n]]
+    } else {
+        next = topk_min_count(t)
+    }
+    return t.counts[slot] - t.errors[slot] >= next
+}
+
+/// The bytes of storage: keys, three 8-byte and two 4-byte numbers per slot, and 4 bytes per hash-table position.
+pub fn topk_memory_bytes(t: &TopK) -> i64 {
+    return seq_bytes_bytes(&t.keys) + seq_i64_bytes(&t.counts) + seq_i64_bytes(&t.errors) + seq_i64_bytes(&t.hashes) + seq_i32_bytes(&t.heap) + seq_i32_bytes(&t.pos) + seq_i32_bytes(&t.table)
+}
+
+/// Encode the summary (kind 'T', version 1): the keys, counts and errors in slot order.
+pub fn topk_to_bytes(t: &TopK) -> bytes {
+    var out = frame_start('T', 1)
+    put_i32(&mut out, t.capacity)
+    put_i64(&mut out, t.seed)
+    put_i64(&mut out, t.total)
+    put_i32(&mut out, len(t.keys))
+    for i in 0..len(t.keys) {
+        put_blob(&mut out, &t.keys[i])
+        put_i64(&mut out, t.counts[i])
+        put_i64(&mut out, t.errors[i])
+    }
+    frame_finish(&mut out)
+    return out
+}
+
+/// Decode a summary written by `topk_to_bytes`, rebuilding its table and heap. Checks that 0 <= error <= count, that the keys are distinct, and that there are at most `capacity` of them.
+pub fn topk_from_bytes(data: &[u8]) -> Result<TopK, DoloError> {
+    var r = frame_open(data, 'T', 1)?
+    let capacity = get_i32(&mut r, data)
+    let seed = get_i64(&mut r, data)
+    let total = get_i64(&mut r, data)
+    let n = get_i32(&mut r, data)
+    if !r.ok {
+        return Result::Err(DoloError::Truncated)
+    }
+    if capacity < 1 || capacity > 16777216 || n < 0 || n > capacity || total < 0 || !can_read(&r, n as i64, 20) {
+        return Result::Err(DoloError::Corrupt)
+    }
+    var t = topk_new(capacity, seed)?
+    t.total = total
+    for i in 0..n {
+        let key = get_blob(&mut r, data)
+        let count = get_i64(&mut r, data)
+        let err = get_i64(&mut r, data)
+        if !r.ok {
+            return Result::Err(DoloError::Corrupt)
+        }
+        if err < 0 || count < err || count < 1 {
+            return Result::Err(DoloError::Corrupt)
+        }
+        let h = hash_bytes(&key, seed)
+        if tk_find(&t, &key, h) >= 0 {
+            return Result::Err(DoloError::Corrupt)
+        }
+        push(t.keys, key)
+        push(t.counts, count)
+        push(t.errors, err)
+        push(t.hashes, h)
+        push(t.pos, i)
+        push(t.heap, i)
+        tk_table_insert(&mut t, i)
+    }
+    if !frame_done(&r) {
+        return Result::Err(frame_error(&r))
+    }
+    var i = n / 2 - 1
+    while i >= 0 {
+        tk_sift_down(&mut t, i)
+        i -= 1
+    }
+    return Result::Ok(t)
+}
+
+// ===========================================================================
+// KLL quantile sketch
+// ===========================================================================
+
+/// The KLL quantile sketch (Karnin, Lang and Liberty, 2016), in the compactor-stack form of Liberty's reference `kll.py`: level h holds items of weight 2^h, its capacity shrinks by 2/3 per level below the top, and a full level is sorted and every other item (from a random offset) moves up a level. It keeps O(k) items, answers rank and quantile queries for any value or fraction, and merges with another sketch of the same `k`. The normalized rank error does not grow with the number of items; measured over 10^6 items (see the README), 99% of rank queries were off by less than 1.4 / k and none by more than 2.7 / k (0.70% and 1.3% for k = 200). It keeps about 3k items. NaN values are refused.
+pub struct Kll {
+    k: i32,
+    levels: [[f64]],
+    n: i64,
+    min: f64,
+    max: f64,
+    size: i32,
+    max_size: i32,
+    rng: i64,
+}
+
+/// An empty sketch with accuracy parameter `k` (8 to 65535; 200 is a common choice). `InvalidArgument` otherwise.
+pub fn kll_new(k: i32, seed: i64) -> Result<Kll, DoloError> {
+    if k < 8 || k > 65535 {
+        return Result::Err(DoloError::InvalidArgument)
+    }
+    var levels: [[f64]] = seq_new()
+    push(levels, seq_new())
+    var s = Kll { k: k, levels: levels, n: 0, min: 0.0, max: 0.0, size: 0, max_size: 0, rng: mix64(seed) }
+    s.max_size = kll_max_size(&s)
+    return Result::Ok(s)
+}
+
+fn kll_capacity(k: i32, h: i32, height: i32) -> i32 {
+    var f = k as f64
+    var d = height - h - 1
+    while d > 0 {
+        f = f * (2.0 / 3.0)
+        d -= 1
+    }
+    return (std::ceil(f) as i32) + 1
+}
+
+fn kll_max_size(s: &Kll) -> i32 {
+    let height = len(s.levels)
+    var t = 0
+    for h in 0..height {
+        t += kll_capacity(s.k, h, height)
+    }
+    return t
+}
+
+// Take level h's items out, leaving it empty.
+fn kll_take(s: &mut Kll, h: i32) -> [f64] {
+    push(s.levels, seq_new())
+    let last = len(s.levels) - 1
+    swap(s.levels, h, last)
+    match pop(s.levels) {
+        Some(v) => { return v }
+        None => { return seq_new() }
+    }
+}
+
+fn kll_compact(s: &mut Kll, h: i32) {
+    if h + 1 >= len(s.levels) {
+        push(s.levels, seq_new())
+    }
+    var cur = kll_take(s, h)
+    std::sort_f64(&mut cur)
+    s.rng = rng_step(s.rng)
+    let offset = (mix64(s.rng) & 1) as i32
+    var start = 0
+    if len(cur) % 2 == 1 {
+        // An odd item out stays where it is.
+        let first = cur[0]
+        let lv = &mut s.levels[h]
+        push(lv, first)
+        start = 1
+    }
+    {
+        let up = &mut s.levels[h + 1]
+        var i = start
+        while i + 1 < len(cur) {
+            push(up, cur[i + offset])
+            i += 2
+        }
+    }
+    var t = 0
+    for i in 0..len(s.levels) {
+        let lv = &s.levels[i]
+        t += len(lv)
+    }
+    s.size = t
+}
+
+fn kll_compress(s: &mut Kll) {
+    s.max_size = kll_max_size(s)
+    while s.size >= s.max_size {
+        var did = false
+        var h = 0
+        while h < len(s.levels) && !did {
+            let lv = &s.levels[h]
+            let n = len(lv)
+            let height = len(s.levels)
+            if n >= kll_capacity(s.k, h, height) {
+                did = true
+            } else {
+                h += 1
+            }
+        }
+        if !did {
+            return
+        }
+        kll_compact(s, h)
+        s.max_size = kll_max_size(s)
+    }
+}
+
+/// Add a value. Returns `false`, changing nothing, for NaN.
+pub fn kll_add(s: &mut Kll, x: f64) -> bool {
+    if x != x {
+        return false
+    }
+    if s.n == 0 {
+        s.min = x
+        s.max = x
+    } else {
+        if x < s.min {
+            s.min = x
+        }
+        if x > s.max {
+            s.max = x
+        }
+    }
+    {
+        let lv = &mut s.levels[0]
+        push(lv, x)
+    }
+    s.n = s.n + 1
+    s.size = s.size + 1
+    if s.size >= s.max_size {
+        kll_compress(s)
+    }
+    return true
+}
+
+/// The number of values added.
+pub fn kll_len(s: &Kll) -> i64 {
+    return s.n
+}
+
+/// The number of values the sketch keeps.
+pub fn kll_retained(s: &Kll) -> i32 {
+    return s.size
+}
+
+/// The smallest value added (exact), or NaN when empty.
+pub fn kll_min(s: &Kll) -> f64 {
+    if s.n == 0 {
+        let zero = 0.0
+        return zero / zero
+    }
+    return s.min
+}
+
+/// The largest value added (exact), or NaN when empty.
+pub fn kll_max(s: &Kll) -> f64 {
+    if s.n == 0 {
+        let zero = 0.0
+        return zero / zero
+    }
+    return s.max
+}
+
+/// The estimated share of values less than or equal to `x`, from 0 to 1 (0 when empty).
+pub fn kll_rank(s: &Kll, x: f64) -> f64 {
+    if s.n == 0 {
+        return 0.0
+    }
+    var w: i64 = 0
+    let one: i64 = 1
+    for h in 0..len(s.levels) {
+        let lv = &s.levels[h]
+        var c: i64 = 0
+        for v in lv {
+            if v <= x {
+                c += 1
+            }
+        }
+        w = w + (c << (h as i64))
+    }
+    return (w as f64) / (s.n as f64)
+}
+
+/// The estimated `q`-quantiles for each fraction in `qs`, in the same order: the smallest retained value whose estimated rank reaches `q`. A fraction at or below 0 gives the minimum, at or above 1 the maximum; NaN when the sketch is empty or `q` is NaN.
+pub fn kll_quantiles(s: &Kll, qs: &[f64]) -> [f64] {
+    var vals: [f64] = seq_new()
+    var weights: [i64] = seq_new()
+    for h in 0..len(s.levels) {
+        let lv = &s.levels[h]
+        for v in lv {
+            push(vals, v)
+            push(weights, (1 as i64) << (h as i64))
+        }
+    }
+    var order = std::index_order(len(vals))
+    std::sort_order_by_f64(&mut order, &vals, false)
+    var cum: [i64] = seq_new()
+    var acc: i64 = 0
+    for i in order {
+        acc = acc + weights[i]
+        push(cum, acc)
+    }
+    var out: [f64] = seq_new()
+    let zero = 0.0
+    for q in qs {
+        if s.n == 0 || q != q {
+            push(out, zero / zero)
+        } else if q <= 0.0 {
+            push(out, s.min)
+        } else if q >= 1.0 {
+            push(out, s.max)
+        } else {
+            let target = q * (s.n as f64)
+            // Binary search for the first cumulative weight >= target.
+            var lo = 0
+            var hi = len(cum) - 1
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if (cum[mid] as f64) >= target {
+                    hi = mid
+                } else {
+                    lo = mid + 1
+                }
+            }
+            push(out, vals[order[lo]])
+        }
+    }
+    return out
+}
+
+/// The estimated `q`-quantile (0.5 for the median); see `kll_quantiles`, which is faster for several fractions.
+pub fn kll_quantile(s: &Kll, q: f64) -> f64 {
+    var qs: [f64] = seq_new()
+    push(qs, q)
+    let r = kll_quantiles(s, &qs)
+    return r[0]
+}
+
+/// Add every value summarised by `b` to `a`. Returns `false`, changing nothing, when their `k` differ.
+pub fn kll_merge(a: &mut Kll, b: &Kll) -> bool {
+    if a.k != b.k {
+        return false
+    }
+    if b.n == 0 {
+        return true
+    }
+    while len(a.levels) < len(b.levels) {
+        push(a.levels, seq_new())
+    }
+    for h in 0..len(b.levels) {
+        let src = &b.levels[h]
+        let dst = &mut a.levels[h]
+        for v in src {
+            push(dst, v)
+        }
+    }
+    if a.n == 0 {
+        a.min = b.min
+        a.max = b.max
+    } else {
+        a.min = std::fmin(a.min, b.min)
+        a.max = std::fmax(a.max, b.max)
+    }
+    a.n = sat_add(a.n, b.n)
+    a.size = a.size + b.size
+    kll_compress(a)
+    return true
+}
+
+/// The bytes of storage: 8 per retained value.
+pub fn kll_memory_bytes(s: &Kll) -> i64 {
+    return (s.size as i64) * 8 + (len(s.levels) as i64) * 16
+}
+
+/// Encode the sketch (kind 'Q', version 1).
+pub fn kll_to_bytes(s: &Kll) -> bytes {
+    var out = frame_start('Q', 1)
+    put_i32(&mut out, s.k)
+    put_i64(&mut out, s.n)
+    put_f64(&mut out, s.min)
+    put_f64(&mut out, s.max)
+    put_i64(&mut out, s.rng)
+    put_i32(&mut out, len(s.levels))
+    for h in 0..len(s.levels) {
+        let lv = &s.levels[h]
+        put_i32(&mut out, len(lv))
+        for v in lv {
+            put_f64(&mut out, v)
+        }
+    }
+    frame_finish(&mut out)
+    return out
+}
+
+/// Decode a sketch written by `kll_to_bytes`. Checks that the level weights add up to the count, that no value is NaN or outside [min, max], and that the sketch is within its size bound.
+pub fn kll_from_bytes(data: &[u8]) -> Result<Kll, DoloError> {
+    var r = frame_open(data, 'Q', 1)?
+    let k = get_i32(&mut r, data)
+    let n = get_i64(&mut r, data)
+    let mn = get_f64(&mut r, data)
+    let mx = get_f64(&mut r, data)
+    let rng = get_i64(&mut r, data)
+    let height = get_i32(&mut r, data)
+    if !r.ok {
+        return Result::Err(DoloError::Truncated)
+    }
+    if k < 8 || k > 65535 || n < 0 || height < 1 || height > 60 {
+        return Result::Err(DoloError::Corrupt)
+    }
+    if n > 0 && !(mn <= mx) {
+        return Result::Err(DoloError::Corrupt)
+    }
+    var levels: [[f64]] = seq_new()
+    var weight: i64 = 0
+    var size = 0
+    let one: i64 = 1
+    for h in 0..height {
+        let c = get_i32(&mut r, data)
+        if !can_read(&r, c as i64, 8) {
+            return Result::Err(DoloError::Corrupt)
+        }
+        var lv: [f64] = seq_new()
+        for i in 0..c {
+            let v = get_f64(&mut r, data)
+            if v != v || v < mn || v > mx {
+                return Result::Err(DoloError::Corrupt)
+            }
+            push(lv, v)
+        }
+        size += c
+        let add = (c as i64) << (h as i64)
+        if add < 0 || (c as i64) > (max_i64() >> (h as i64)) {
+            return Result::Err(DoloError::Corrupt)
+        }
+        weight = sat_add(weight, add)
+        push(levels, lv)
+    }
+    if !frame_done(&r) {
+        return Result::Err(frame_error(&r))
+    }
+    if weight != n {
+        return Result::Err(DoloError::Corrupt)
+    }
+    var s = Kll { k: k, levels: levels, n: n, min: mn, max: mx, size: size, max_size: 0, rng: rng }
+    s.max_size = kll_max_size(&s)
+    if size > s.max_size {
+        return Result::Err(DoloError::Corrupt)
+    }
+    return Result::Ok(s)
+}
+
+// ===========================================================================
+// Reservoir sampling
+// ===========================================================================
+
+fn next_bits(state: &mut i64) -> i64 {
+    *state = rng_step(*state)
+    return mix64(*state)
+}
+
+fn next_unit(state: &mut i64) -> f64 {
+    return unit_open(next_bits(state))
+}
+
+// ln(1 - w) for 0 <= w < 1, accurate for small w.
+fn ln1m(w: f64) -> f64 {
+    if w < 0.0001 {
+        return -w * (1.0 + w * (0.5 + w * (1.0 / 3.0 + w * 0.25)))
+    }
+    return ln(1.0 - w)
+}
+
+/// A uniform random sample of `k` items from a stream of unknown length, by Li's Algorithm L (1994): after the first `k` items it draws how many items to skip, so the work is O(k (1 + log(n / k))) random numbers rather than one per item. Each of the `seen` items is in the sample with probability k / seen. Use `reservoir_offer` to let the reservoir keep copies of byte-string items in `items`, or `reservoir_slot` to keep your own sample of any type.
+pub struct Reservoir {
+    items: [bytes],
+    k: i32,
+    seen: i64,
+    next: i64,
+    w: f64,
+    rng: i64,
+}
+
+/// An empty reservoir for a sample of `k` items (1 to 2^24). `InvalidArgument` otherwise.
+pub fn reservoir_new(k: i32, seed: i64) -> Result<Reservoir, DoloError> {
+    if k < 1 || k > 16777216 {
+        return Result::Err(DoloError::InvalidArgument)
+    }
+    return Result::Ok(Reservoir { items: seq_new(), k: k, seen: 0, next: 0, w: 1.0, rng: mix64(seed) })
+}
+
+// The index of the next item to take after item `i`, given w.
+fn res_skip(r: &mut Reservoir, i: i64) -> i64 {
+    let num = ln(next_unit(&mut r.rng))
+    let den = ln1m(r.w)
+    if !(den < 0.0) {
+        return max_i64()
+    }
+    let s = std::floor(num / den)
+    if !(s < 9.0e18) || (i + 1) > max_i64() - (s as i64) {
+        return max_i64()
+    }
+    return i + 1 + (s as i64)
+}
+
+/// Decide what to do with the next item of the stream: the sample position (0 to k - 1) it should be stored at, replacing whatever is there, or -1 to drop it. The first `k` items go to positions 0, 1, ..., k - 1 in order. To keep a sample of your own type, call this once per item and store the item at the returned position.
+pub fn reservoir_slot(r: &mut Reservoir) -> i32 {
+    let i = r.seen
+    r.seen = r.seen + 1
+    let k = r.k as i64
+    if i < k {
+        if i == k - 1 {
+            r.w = exp(ln(next_unit(&mut r.rng)) / (k as f64))
+            r.next = res_skip(r, i)
+        }
+        return i as i32
+    }
+    if i != r.next {
+        return -1
+    }
+    let slot = urem(next_bits(&mut r.rng), k) as i32
+    r.w = r.w * exp(ln(next_unit(&mut r.rng)) / (k as f64))
+    r.next = res_skip(r, i)
+    return slot
+}
+
+/// Offer a byte-string item: a copy is stored in `items` when it is sampled. Returns whether it was.
+pub fn reservoir_offer(r: &mut Reservoir, item: &[u8]) -> bool {
+    let slot = reservoir_slot(r)
+    if slot < 0 {
+        return false
+    }
+    if slot >= len(r.items) {
+        push(r.items, std::clone_bytes(item))
+    } else {
+        r.items[slot] = std::clone_bytes(item)
+    }
+    return true
+}
+
+/// Offer an `i64` item, stored as its 8 little-endian bytes (read it back with `reservoir_item_i64`).
+pub fn reservoir_offer_i64(r: &mut Reservoir, item: i64) -> bool {
+    let b = le_bytes(item)
+    return reservoir_offer(r, &b)
+}
+
+/// The `i64` item at sample position `i`, or 0 when `i` is out of range or does not hold 8 bytes.
+pub fn reservoir_item_i64(r: &Reservoir, i: i32) -> i64 {
+    if i < 0 || i >= len(r.items) {
+        return 0
+    }
+    let b = &r.items[i]
+    if len(b) != 8 {
+        return 0
+    }
+    return read64(b, 0)
+}
+
+/// The number of items offered so far.
+pub fn reservoir_seen(r: &Reservoir) -> i64 {
+    return r.seen
+}
+
+/// The number of items held in `items` (at most k).
+pub fn reservoir_len(r: &Reservoir) -> i32 {
+    return len(r.items)
+}
+
+/// The bytes of storage: the sampled items.
+pub fn reservoir_memory_bytes(r: &Reservoir) -> i64 {
+    return seq_bytes_bytes(&r.items)
+}
+
+/// Encode the reservoir and its sample (kind 'R', version 1).
+pub fn reservoir_to_bytes(r: &Reservoir) -> bytes {
+    var out = frame_start('R', 1)
+    put_i32(&mut out, r.k)
+    put_i64(&mut out, r.seen)
+    put_i64(&mut out, r.next)
+    put_f64(&mut out, r.w)
+    put_i64(&mut out, r.rng)
+    put_i32(&mut out, len(r.items))
+    for i in 0..len(r.items) {
+        put_blob(&mut out, &r.items[i])
+    }
+    frame_finish(&mut out)
+    return out
+}
+
+/// Decode a reservoir written by `reservoir_to_bytes`.
+pub fn reservoir_from_bytes(data: &[u8]) -> Result<Reservoir, DoloError> {
+    var r = frame_open(data, 'R', 1)?
+    let k = get_i32(&mut r, data)
+    let seen = get_i64(&mut r, data)
+    let next = get_i64(&mut r, data)
+    let w = get_f64(&mut r, data)
+    let rng = get_i64(&mut r, data)
+    let n = get_i32(&mut r, data)
+    if !r.ok {
+        return Result::Err(DoloError::Truncated)
+    }
+    if k < 1 || k > 16777216 || seen < 0 || next < 0 || !(w >= 0.0 && w <= 1.0) || n < 0 || n > k || (n as i64) > seen || !can_read(&r, n as i64, 4) {
+        return Result::Err(DoloError::Corrupt)
+    }
+    if seen >= (k as i64) && next < seen {
+        return Result::Err(DoloError::Corrupt)
+    }
+    var items: [bytes] = seq_new()
+    for i in 0..n {
+        push(items, get_blob(&mut r, data))
+    }
+    if !frame_done(&r) {
+        return Result::Err(frame_error(&r))
+    }
+    return Result::Ok(Reservoir { items: items, k: k, seen: seen, next: next, w: w, rng: rng })
+}
+
+// ===========================================================================
+// Weighted reservoir sampling (A-ExpJ)
+// ===========================================================================
+
+/// A weighted random sample of `k` items without replacement, by Efraimidis and Spirakis's A-ExpJ (2006): each item gets the key u^(1 / weight) and the sample is the `k` largest keys, but after the reservoir fills, the algorithm draws how much weight to skip, so it needs O(k log(n / k)) random numbers rather than one per item. Keys are kept as logarithms (`ln(u) / weight`, in `keys`) so that very small and very large weights do not underflow. Use `wreservoir_offer` to keep copies of byte-string items, or `wreservoir_slot` for your own storage.
+pub struct WeightedReservoir {
+    items: [bytes],
+    keys: [f64],
+    heap: [i32],
+    pos: [i32],
+    k: i32,
+    seen: i64,
+    total_weight: f64,
+    skip: f64,
+    rng: i64,
+}
+
+/// An empty weighted reservoir for `k` items (1 to 2^24). `InvalidArgument` otherwise.
+pub fn wreservoir_new(k: i32, seed: i64) -> Result<WeightedReservoir, DoloError> {
+    if k < 1 || k > 16777216 {
+        return Result::Err(DoloError::InvalidArgument)
+    }
+    return Result::Ok(WeightedReservoir { items: seq_new(), keys: seq_new(), heap: seq_new(), pos: seq_new(), k: k, seen: 0, total_weight: 0.0, skip: 0.0, rng: mix64(seed) })
+}
+
+fn wr_swap(r: &mut WeightedReservoir, i: i32, j: i32) {
+    let a = r.heap[i]
+    let b = r.heap[j]
+    r.heap[i] = b
+    r.heap[j] = a
+    r.pos[b] = i
+    r.pos[a] = j
+}
+
+fn wr_sift_down(r: &mut WeightedReservoir, start: i32) {
+    var i = start
+    let n = len(r.heap)
+    while true {
+        let l = 2 * i + 1
+        if l >= n {
+            return
+        }
+        var c = l
+        if l + 1 < n && r.keys[r.heap[l + 1]] < r.keys[r.heap[l]] {
+            c = l + 1
+        }
+        if r.keys[r.heap[c]] < r.keys[r.heap[i]] {
+            wr_swap(r, i, c)
+            i = c
+        } else {
+            return
+        }
+    }
+}
+
+fn wr_sift_up(r: &mut WeightedReservoir, start: i32) {
+    var i = start
+    while i > 0 {
+        let parent = (i - 1) / 2
+        if r.keys[r.heap[i]] < r.keys[r.heap[parent]] {
+            wr_swap(r, i, parent)
+            i = parent
+        } else {
+            return
+        }
+    }
+}
+
+fn wr_new_skip(r: &mut WeightedReservoir) {
+    let tmin = r.keys[r.heap[0]]
+    let u = next_unit(&mut r.rng)
+    r.skip = ln(u) / tmin
+}
+
+/// Decide what to do with the next item, of weight `weight` (a positive finite number): the sample position it should be stored at, replacing whatever is there, or -1 to drop it. Items with a weight that is not positive and finite are dropped and not counted. Keep weights within a factor of about 10^300 of each other.
+pub fn wreservoir_slot(r: &mut WeightedReservoir, weight: f64) -> i32 {
+    if !(weight > 0.0) || !is_finite(weight) {
+        return -1
+    }
+    r.seen = r.seen + 1
+    r.total_weight = r.total_weight + weight
+    if len(r.keys) < r.k {
+        let slot = len(r.keys)
+        push(r.keys, ln(next_unit(&mut r.rng)) / weight)
+        push(r.pos, len(r.heap))
+        push(r.heap, slot)
+        let last = len(r.heap) - 1
+        wr_sift_up(r, last)
+        if len(r.keys) == r.k {
+            wr_new_skip(r)
+        }
+        return slot
+    }
+    r.skip = r.skip - weight
+    if r.skip > 0.0 {
+        return -1
+    }
+    let s = r.heap[0]
+    let tmin = r.keys[s]
+    let tw = exp(weight * tmin)
+    var u2 = tw + (1.0 - tw) * next_unit(&mut r.rng)
+    if u2 >= 1.0 {
+        u2 = 0.9999999999999999
+    }
+    r.keys[s] = ln(u2) / weight
+    wr_sift_down(r, 0)
+    wr_new_skip(r)
+    return s
+}
+
+/// Offer a byte-string item with `weight`; a copy is stored in `items` when it is sampled. Returns whether it was.
+pub fn wreservoir_offer(r: &mut WeightedReservoir, item: &[u8], weight: f64) -> bool {
+    let slot = wreservoir_slot(r, weight)
+    if slot < 0 {
+        return false
+    }
+    if slot >= len(r.items) {
+        push(r.items, std::clone_bytes(item))
+    } else {
+        r.items[slot] = std::clone_bytes(item)
+    }
+    return true
+}
+
+/// Offer an `i64` item with `weight`, stored as its 8 little-endian bytes (read it back with `wreservoir_item_i64`).
+pub fn wreservoir_offer_i64(r: &mut WeightedReservoir, item: i64, weight: f64) -> bool {
+    let b = le_bytes(item)
+    return wreservoir_offer(r, &b, weight)
+}
+
+/// The `i64` item at sample position `i`, or 0 when out of range or not 8 bytes.
+pub fn wreservoir_item_i64(r: &WeightedReservoir, i: i32) -> i64 {
+    if i < 0 || i >= len(r.items) {
+        return 0
+    }
+    let b = &r.items[i]
+    if len(b) != 8 {
+        return 0
+    }
+    return read64(b, 0)
+}
+
+/// The number of items with a valid weight offered so far.
+pub fn wreservoir_seen(r: &WeightedReservoir) -> i64 {
+    return r.seen
+}
+
+/// The total weight of the items offered so far.
+pub fn wreservoir_total_weight(r: &WeightedReservoir) -> f64 {
+    return r.total_weight
+}
+
+/// The number of items held in `items` (at most k).
+pub fn wreservoir_len(r: &WeightedReservoir) -> i32 {
+    return len(r.items)
+}
+
+/// The bytes of storage: the sampled items, and 16 bytes of key and heap data per position.
+pub fn wreservoir_memory_bytes(r: &WeightedReservoir) -> i64 {
+    return seq_bytes_bytes(&r.items) + seq_f64_bytes(&r.keys) + seq_i32_bytes(&r.heap) + seq_i32_bytes(&r.pos)
+}
+
+/// Encode the reservoir and its sample (kind 'W', version 1).
+pub fn wreservoir_to_bytes(r: &WeightedReservoir) -> bytes {
+    var out = frame_start('W', 1)
+    put_i32(&mut out, r.k)
+    put_i64(&mut out, r.seen)
+    put_f64(&mut out, r.total_weight)
+    put_f64(&mut out, r.skip)
+    put_i64(&mut out, r.rng)
+    put_i32(&mut out, len(r.keys))
+    for v in r.keys {
+        put_f64(&mut out, v)
+    }
+    put_i32(&mut out, len(r.items))
+    for i in 0..len(r.items) {
+        put_blob(&mut out, &r.items[i])
+    }
+    frame_finish(&mut out)
+    return out
+}
+
+/// Decode a reservoir written by `wreservoir_to_bytes`, rebuilding its heap. Checks that every key is a logarithm (not positive, not NaN) and the counts are consistent.
+pub fn wreservoir_from_bytes(data: &[u8]) -> Result<WeightedReservoir, DoloError> {
+    var r = frame_open(data, 'W', 1)?
+    let k = get_i32(&mut r, data)
+    let seen = get_i64(&mut r, data)
+    let total = get_f64(&mut r, data)
+    let skip = get_f64(&mut r, data)
+    let rng = get_i64(&mut r, data)
+    let nk = get_i32(&mut r, data)
+    if !r.ok {
+        return Result::Err(DoloError::Truncated)
+    }
+    if k < 1 || k > 16777216 || seen < 0 || nk < 0 || nk > k || (nk as i64) > seen || !(total >= 0.0) || skip != skip || !can_read(&r, nk as i64, 8) {
+        return Result::Err(DoloError::Corrupt)
+    }
+    var w = WeightedReservoir { items: seq_new(), keys: seq_new(), heap: seq_new(), pos: seq_new(), k: k, seen: seen, total_weight: total, skip: skip, rng: rng }
+    for i in 0..nk {
+        let v = get_f64(&mut r, data)
+        if !(v <= 0.0) {
+            return Result::Err(DoloError::Corrupt)
+        }
+        push(w.keys, v)
+        push(w.pos, i)
+        push(w.heap, i)
+    }
+    let ni = get_i32(&mut r, data)
+    if !r.ok || ni < 0 || (ni != 0 && ni != nk) || !can_read(&r, ni as i64, 4) {
+        return Result::Err(DoloError::Corrupt)
+    }
+    for i in 0..ni {
+        push(w.items, get_blob(&mut r, data))
+    }
+    if !frame_done(&r) {
+        return Result::Err(frame_error(&r))
+    }
+    var i = nk / 2 - 1
+    while i >= 0 {
+        wr_sift_down(&mut w, i)
+        i -= 1
+    }
+    return Result::Ok(w)
+}
+
+// ===========================================================================
+// Consistent hashing
+// ===========================================================================
+
+/// Jump consistent hash (Lamping and Veach, 2014): the bucket, 0 to `buckets` - 1, for a 64-bit key. Bit-for-bit the reference C function. Growing from n to n + 1 buckets moves only the keys that land in the new bucket (1 / (n + 1) of them) and moves none between old buckets. No memory, O(ln buckets) time. Returns -1 when `buckets` < 1.
+pub fn jump_hash(key: i64, buckets: i32) -> i32 {
+    if buckets < 1 {
+        return -1
+    }
+    var k = key
+    var b: i64 = -1
+    var j: i64 = 0
+    let n = buckets as i64
+    while j < n {
+        b = j
+        k = k * 2862933555777941757 + 1
+        j = (((b + 1) as f64) * (2147483648.0 / ((lsr(k, 33) + 1) as f64))) as i64
+    }
+    return b as i32
+}
+
+/// `jump_hash` of a byte string, hashed with `hash_bytes(item, seed)`.
+pub fn jump_hash_bytes(item: &[u8], buckets: i32, seed: i64) -> i32 {
+    return jump_hash(hash_bytes(item, seed), buckets)
+}
+
+fn hrw_score(hk: i64, node: &[u8], seed: i64) -> i64 {
+    return mix64(hk ^ hash_bytes(node, seed))
+}
+
+/// Rendezvous (highest random weight) hashing: the index in `nodes` of the node with the highest score for `key`, where a node's score is a hash of the key and the node's name. Removing a node moves only the keys it had; adding one takes about 1 / n of the keys from the others. O(number of nodes) per lookup. Returns -1 when `nodes` is empty.
+pub fn rendezvous_pick(nodes: &[bytes], key: &[u8], seed: i64) -> i32 {
+    let hk = hash_bytes(key, seed)
+    var best = -1
+    var best_score: i64 = 0
+    for i in 0..len(nodes) {
+        let s = hrw_score(hk, &nodes[i], seed)
+        if best < 0 || ult(best_score, s) {
+            best = i
+            best_score = s
+        }
+    }
+    return best
+}
+
+/// Weighted rendezvous hashing (the logarithmic method): node `i` wins a share of keys proportional to `weights[i]`, with score -weights[i] / ln(u) for a uniform u from the key-and-node hash. Nodes with a weight that is not positive and finite never win. Returns -1 when no node can win or the two sequences differ in length.
+pub fn rendezvous_pick_weighted(nodes: &[bytes], weights: &[f64], key: &[u8], seed: i64) -> i32 {
+    if len(nodes) != len(weights) {
+        return -1
+    }
+    let hk = hash_bytes(key, seed)
+    var best = -1
+    var best_score = 0.0
+    for i in 0..len(nodes) {
+        let w = weights[i]
+        if w > 0.0 && is_finite(w) {
+            let u = unit_open(hrw_score(hk, &nodes[i], seed))
+            let s = -w / ln(u)
+            if best < 0 || s > best_score {
+                best = i
+                best_score = s
+            }
+        }
+    }
+    return best
+}
+
+/// The indices of the `n` nodes with the highest rendezvous scores for `key`, best first: the preference list for placing `n` replicas. `n` larger than the node count gives every node.
+pub fn rendezvous_rank(nodes: &[bytes], key: &[u8], seed: i64, n: i32) -> [i32] {
+    let hk = hash_bytes(key, seed)
+    var scores: [i64] = seq_new()
+    for i in 0..len(nodes) {
+        push(scores, hrw_score(hk, &nodes[i], seed) ^ min_i64())
+    }
+    var order = std::index_order(len(nodes))
+    std::sort_order_by_i64(&mut order, &scores, true)
+    var out: [i32] = seq_new()
+    for i in 0..len(order) {
+        if i < n {
+            push(out, order[i])
+        }
+    }
+    return out
+}
+
+/// A consistent-hash ring with virtual nodes (Karger et al., 1997): each node is placed at `vnodes` points on a 64-bit ring, and a key belongs to the first point at or after its hash. Adding or removing a node moves only the keys of that node's arcs; more virtual nodes give a more even split (the load's spread is about 1 / sqrt(vnodes)). Node ids are positions in `nodes` and stay fixed: a removed node keeps its id (`alive` false) and gets it back if added again. `points` (sorted as unsigned values, stored with the top bit flipped) and `owners` are the ring.
+pub struct HashRing {
+    nodes: [bytes],
+    alive: [bool],
+    points: [i64],
+    owners: [i32],
+    vnodes: i32,
+    seed: i64,
+}
+
+/// An empty ring with `vnodes` points per node (1 to 65536). `InvalidArgument` otherwise.
+pub fn ring_new(vnodes: i32, seed: i64) -> Result<HashRing, DoloError> {
+    if vnodes < 1 || vnodes > 65536 {
+        return Result::Err(DoloError::InvalidArgument)
+    }
+    return Result::Ok(HashRing { nodes: seq_new(), alive: seq_new(), points: seq_new(), owners: seq_new(), vnodes: vnodes, seed: seed })
+}
+
+/// The id of the node named `node`, alive or removed, or -1.
+pub fn ring_node_id(r: &HashRing, node: &[u8]) -> i32 {
+    for i in 0..len(r.nodes) {
+        if std::bytes_eq(&r.nodes[i], node) {
+            return i
+        }
+    }
+    return -1
+}
+
+fn ring_point(node: &[u8], v: i32, seed: i64) -> i64 {
+    return hash_bytes(node, mix64(seed + golden() * ((v + 1) as i64))) ^ min_i64()
+}
+
+fn ring_rebuild(r: &mut HashRing, pts: [i64], own: [i32]) {
+    var order = std::index_order(len(pts))
+    std::sort_order_by_i64(&mut order, &pts, false)
+    var np: [i64] = seq_new()
+    var no: [i32] = seq_new()
+    for i in order {
+        push(np, pts[i])
+        push(no, own[i])
+    }
+    r.points = np
+    r.owners = no
+}
+
+/// Add a node by name and return its id, or -1 when a node of that name is already on the ring or the ring would exceed 2^28 points (nodes ever added times `vnodes`). O(total points) plus sorting.
+pub fn ring_add(r: &mut HashRing, node: &[u8]) -> i32 {
+    var id = ring_node_id(r, node)
+    if id >= 0 && r.alive[id] {
+        return -1
+    }
+    if id < 0 && ((len(r.nodes) + 1) as i64) * (r.vnodes as i64) > 268435456 {
+        return -1
+    }
+    if id < 0 {
+        id = len(r.nodes)
+        push(r.nodes, std::clone_bytes(node))
+        push(r.alive, true)
+    } else {
+        r.alive[id] = true
+    }
+    var pts: [i64] = seq_new()
+    var own: [i32] = seq_new()
+    for i in 0..len(r.points) {
+        push(pts, r.points[i])
+        push(own, r.owners[i])
+    }
+    for v in 0..r.vnodes {
+        push(pts, ring_point(node, v, r.seed))
+        push(own, id)
+    }
+    ring_rebuild(r, pts, own)
+    return id
+}
+
+/// Remove a node by name. Returns `false` when no live node has that name. Its keys move to the nodes after its points; no other key moves.
+pub fn ring_remove(r: &mut HashRing, node: &[u8]) -> bool {
+    let id = ring_node_id(r, node)
+    if id < 0 || !r.alive[id] {
+        return false
+    }
+    r.alive[id] = false
+    var pts: [i64] = seq_new()
+    var own: [i32] = seq_new()
+    for i in 0..len(r.points) {
+        if r.owners[i] != id {
+            push(pts, r.points[i])
+            push(own, r.owners[i])
+        }
+    }
+    r.points = pts
+    r.owners = own
+    return true
+}
+
+/// The id of the node that owns a 64-bit key hash, or -1 when the ring has no live node. O(log points).
+pub fn ring_lookup_hash(r: &HashRing, h: i64) -> i32 {
+    let n = len(r.points)
+    if n == 0 {
+        return -1
+    }
+    let f = h ^ min_i64()
+    var lo = 0
+    var hi = n
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if r.points[mid] < f {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo == n {
+        lo = 0
+    }
+    return r.owners[lo]
+}
+
+/// The id of the node that owns a byte-string key (hashed with the ring's seed), or -1.
+pub fn ring_lookup(r: &HashRing, key: &[u8]) -> i32 {
+    return ring_lookup_hash(r, hash_bytes(key, r.seed))
+}
+
+/// The id of the node that owns an `i64` key, or -1.
+pub fn ring_lookup_i64(r: &HashRing, key: i64) -> i32 {
+    return ring_lookup_hash(r, hash_i64(key, r.seed))
+}
+
+/// The number of live nodes.
+pub fn ring_len(r: &HashRing) -> i32 {
+    var c = 0
+    for a in r.alive {
+        if a {
+            c += 1
+        }
+    }
+    return c
+}
+
+/// The bytes of storage: node names, and 12 bytes per ring point.
+pub fn ring_memory_bytes(r: &HashRing) -> i64 {
+    return seq_bytes_bytes(&r.nodes) + (len(r.alive) as i64) + seq_i64_bytes(&r.points) + seq_i32_bytes(&r.owners)
+}
+
+/// Encode the ring (kind 'G', version 1): the node names and which are live. The points are recomputed when decoding.
+pub fn ring_to_bytes(r: &HashRing) -> bytes {
+    var out = frame_start('G', 1)
+    put_i32(&mut out, r.vnodes)
+    put_i64(&mut out, r.seed)
+    put_i32(&mut out, len(r.nodes))
+    for i in 0..len(r.nodes) {
+        put_blob(&mut out, &r.nodes[i])
+        put_bool(&mut out, r.alive[i])
+    }
+    frame_finish(&mut out)
+    return out
+}
+
+/// Decode a ring written by `ring_to_bytes`. Checks that node names are distinct.
+pub fn ring_from_bytes(data: &[u8]) -> Result<HashRing, DoloError> {
+    var r = frame_open(data, 'G', 1)?
+    let vnodes = get_i32(&mut r, data)
+    let seed = get_i64(&mut r, data)
+    let n = get_i32(&mut r, data)
+    if !r.ok {
+        return Result::Err(DoloError::Truncated)
+    }
+    if vnodes < 1 || vnodes > 65536 || n < 0 || !can_read(&r, n as i64, 5) {
+        return Result::Err(DoloError::Corrupt)
+    }
+    if (n as i64) * (vnodes as i64) > 268435456 {
+        return Result::Err(DoloError::Corrupt)
+    }
+    var ring = ring_new(vnodes, seed)?
+    var names: [bytes] = seq_new()
+    var alive: [bool] = seq_new()
+    for i in 0..n {
+        let name = get_blob(&mut r, data)
+        let a = get_bool(&mut r, data)
+        push(names, name)
+        push(alive, a)
+    }
+    if !frame_done(&r) {
+        return Result::Err(frame_error(&r))
+    }
+    var sorted: [bytes] = seq_new()
+    for i in 0..n {
+        push(sorted, std::clone_bytes(&names[i]))
+    }
+    std::sort_bytes(&mut sorted)
+    for i in 1..n {
+        if std::bytes_eq(&sorted[i], &sorted[i - 1]) {
+            return Result::Err(DoloError::Corrupt)
+        }
+    }
+    var pts: [i64] = seq_new()
+    var own: [i32] = seq_new()
+    for i in 0..n {
+        if alive[i] {
+            let name = &names[i]
+            for v in 0..vnodes {
+                push(pts, ring_point(name, v, seed))
+                push(own, i)
+            }
+        }
+    }
+    ring.nodes = names
+    ring.alive = alive
+    ring_rebuild(&mut ring, pts, own)
+    return Result::Ok(ring)
+}
+
+// ===========================================================================
+// Rate limiting
+//
+// Every limiter is plain state. Time is an `i64` in units of the caller's
+// choosing (seconds, milliseconds, nanoseconds), passed as `now`; nothing
+// reads a clock. A `now` earlier than one seen before is treated as that
+// earlier-seen time, so a clock that steps back never grants extra requests.
+// Keep times within ±2^62.
+// ===========================================================================
+
+/// The answer to a rate-limited request: whether it is allowed; how many more requests of size 1 would be allowed right now afterwards; and when it is refused, how long to wait before the same request can succeed (0 when allowed, -1 when it never can, because it is larger than the limiter's capacity). For `SlidingWindow`, `retry_after` is a lower bound.
+pub struct Decision {
+    allowed: bool,
+    remaining: i64,
+    retry_after: i64,
+}
+
+fn two62() -> i64 {
+    return 4611686018427387904
+}
+
+fn ceil_div(a: i64, b: i64) -> i64 {
+    return (a + b - 1) / b
+}
+
+/// A token bucket: holds at most `capacity` tokens, gains `rate` tokens every `period` time units (continuously, in exact integer arithmetic), and a request of n tokens is allowed when n are there. Allows bursts of up to `capacity` and a long-run rate of rate / period. `level` counts tokens in units of 1 / period.
+pub struct TokenBucket {
+    capacity: i64,
+    rate: i64,
+    period: i64,
+    level: i64,
+    last: i64,
+}
+
+/// A full bucket of `capacity` tokens refilled at `rate` tokens per `period`, as of time `now`. All three must be at least 1 and capacity times period at most 2^62; `InvalidArgument` otherwise.
+pub fn token_bucket_new(capacity: i64, rate: i64, period: i64, now: i64) -> Result<TokenBucket, DoloError> {
+    if capacity < 1 || rate < 1 || period < 1 || capacity > two62() / period {
+        return Result::Err(DoloError::InvalidArgument)
+    }
+    return Result::Ok(TokenBucket { capacity: capacity, rate: rate, period: period, level: capacity * period, last: now })
+}
+
+fn tb_refill(b: &mut TokenBucket, now: i64) {
+    if now <= b.last {
+        return
+    }
+    let full = b.capacity * b.period
+    let elapsed = now - b.last
+    b.last = now
+    if elapsed < 0 || elapsed >= ceil_div(full - b.level, b.rate) {
+        b.level = full
+        return
+    }
+    b.level = b.level + elapsed * b.rate
+}
+
+/// Take `n` tokens at time `now` if they are there.
+pub fn token_bucket_take(b: &mut TokenBucket, n: i64, now: i64) -> Decision {
+    tb_refill(b, now)
+    if n < 0 || n > b.capacity {
+        return Decision { allowed: false, remaining: b.level / b.period, retry_after: -1 }
+    }
+    let need = n * b.period
+    if b.level >= need {
+        b.level = b.level - need
+        return Decision { allowed: true, remaining: b.level / b.period, retry_after: 0 }
+    }
+    return Decision { allowed: false, remaining: b.level / b.period, retry_after: ceil_div(need - b.level, b.rate) }
+}
+
+/// The whole tokens available at time `now`, without changing the bucket.
+pub fn token_bucket_available(b: &TokenBucket, now: i64) -> i64 {
+    var c = *b
+    tb_refill(&mut c, now)
+    return c.level / c.period
+}
+
+/// Encode the bucket (kind 'b', version 1).
+pub fn token_bucket_to_bytes(b: &TokenBucket) -> bytes {
+    var out = frame_start('b', 1)
+    put_i64(&mut out, b.capacity)
+    put_i64(&mut out, b.rate)
+    put_i64(&mut out, b.period)
+    put_i64(&mut out, b.level)
+    put_i64(&mut out, b.last)
+    frame_finish(&mut out)
+    return out
+}
+
+/// Decode a bucket written by `token_bucket_to_bytes`.
+pub fn token_bucket_from_bytes(data: &[u8]) -> Result<TokenBucket, DoloError> {
+    var r = frame_open(data, 'b', 1)?
+    let capacity = get_i64(&mut r, data)
+    let rate = get_i64(&mut r, data)
+    let period = get_i64(&mut r, data)
+    let level = get_i64(&mut r, data)
+    let last = get_i64(&mut r, data)
+    if !frame_done(&r) {
+        return Result::Err(frame_error(&r))
+    }
+    if capacity < 1 || rate < 1 || period < 1 || capacity > two62() / period || level < 0 || level > capacity * period {
+        return Result::Err(DoloError::Corrupt)
+    }
+    return Result::Ok(TokenBucket { capacity: capacity, rate: rate, period: period, level: level, last: last })
+}
+
+/// The generic cell rate algorithm (GCRA, the leaky bucket as a meter): one request per `interval` time units in the long run, with bursts of up to `burst` requests. It stores a single time, the theoretical arrival time `tat`. Its decisions are identical to those of a `TokenBucket` with capacity `burst`, one token per `interval`, created at the time of the first request. The clock starts at the first request, which finds a full burst available.
+pub struct Gcra {
+    interval: i64,
+    burst: i64,
+    tat: i64,
+    last: i64,
+    started: bool,
+}
+
+/// A limiter allowing one request per `interval` with bursts of `burst`. Both at least 1, and interval times burst at most 2^61; `InvalidArgument` otherwise.
+pub fn gcra_new(interval: i64, burst: i64) -> Result<Gcra, DoloError> {
+    if interval < 1 || burst < 1 || burst > (two62() / 2) / interval {
+        return Result::Err(DoloError::InvalidArgument)
+    }
+    return Result::Ok(Gcra { interval: interval, burst: burst, tat: 0, last: 0, started: false })
+}
+
+/// Admit `n` requests (cells) at time `now` if the limit allows.
+pub fn gcra_take(g: &mut Gcra, n: i64, now: i64) -> Decision {
+    if !g.started {
+        g.started = true
+        g.tat = now
+        g.last = now
+    }
+    var at = now
+    if at < g.last {
+        at = g.last
+    }
+    g.last = at
+    var base = at
+    if g.tat > at {
+        base = g.tat
+    }
+    let span = g.burst * g.interval
+    let used = base - at
+    if n < 0 || n > g.burst {
+        return Decision { allowed: false, remaining: (span - used) / g.interval, retry_after: -1 }
+    }
+    let new_tat = base + n * g.interval
+    let late = new_tat - at - span
+    if late > 0 {
+        return Decision { allowed: false, remaining: (span - used) / g.interval, retry_after: late }
+    }
+    g.tat = new_tat
+    return Decision { allowed: true, remaining: (span - (new_tat - at)) / g.interval, retry_after: 0 }
+}
+
+/// Encode the limiter (kind 'g', version 1).
+pub fn gcra_to_bytes(g: &Gcra) -> bytes {
+    var out = frame_start('g', 1)
+    put_i64(&mut out, g.interval)
+    put_i64(&mut out, g.burst)
+    put_i64(&mut out, g.tat)
+    put_i64(&mut out, g.last)
+    put_bool(&mut out, g.started)
+    frame_finish(&mut out)
+    return out
+}
+
+/// Decode a limiter written by `gcra_to_bytes`.
+pub fn gcra_from_bytes(data: &[u8]) -> Result<Gcra, DoloError> {
+    var r = frame_open(data, 'g', 1)?
+    let interval = get_i64(&mut r, data)
+    let burst = get_i64(&mut r, data)
+    let tat = get_i64(&mut r, data)
+    let last = get_i64(&mut r, data)
+    let started = get_bool(&mut r, data)
+    if !frame_done(&r) {
+        return Result::Err(frame_error(&r))
+    }
+    if interval < 1 || burst < 1 || burst > (two62() / 2) / interval {
+        return Result::Err(DoloError::Corrupt)
+    }
+    if started && (tat - last > burst * interval || tat < last - two62()) {
+        return Result::Err(DoloError::Corrupt)
+    }
+    return Result::Ok(Gcra { interval: interval, burst: burst, tat: tat, last: last, started: started })
+}
+
+/// A sliding-window log: remembers the time of every allowed request in the last `window` time units and allows at most `limit` of them. Exact, at the cost of memory proportional to `limit`. A request at time t counts against every window that contains t, that is, until time t + window.
+pub struct SlidingLog {
+    stamps: [i64],
+    head: i32,
+    limit: i64,
+    window: i64,
+    last: i64,
+    started: bool,
+}
+
+/// A log allowing `limit` requests (1 to 2^24) per `window` (at least 1) time units. `InvalidArgument` otherwise.
+pub fn sliding_log_new(limit: i64, window: i64) -> Result<SlidingLog, DoloError> {
+    if limit < 1 || limit > 16777216 || window < 1 || window > two62() {
+        return Result::Err(DoloError::InvalidArgument)
+    }
+    return Result::Ok(SlidingLog { stamps: seq_new(), head: 0, limit: limit, window: window, last: 0, started: false })
+}
+
+/// Admit `n` requests at time `now` if fewer than `limit` - n + 1 were allowed in the window ending at `now`.
+pub fn sliding_log_take(s: &mut SlidingLog, n: i64, now: i64) -> Decision {
+    var at = now
+    if s.started && at < s.last {
+        at = s.last
+    }
+    s.last = at
+    s.started = true
+    while s.head < len(s.stamps) && s.stamps[s.head] <= at - s.window {
+        s.head += 1
+    }
+    if s.head > 1024 && s.head * 2 > len(s.stamps) {
+        var keep: [i64] = seq_new()
+        for i in s.head..len(s.stamps) {
+            push(keep, s.stamps[i])
+        }
+        s.stamps = keep
+        s.head = 0
+    }
+    let count = (len(s.stamps) - s.head) as i64
+    if n < 0 || n > s.limit {
+        return Decision { allowed: false, remaining: s.limit - count, retry_after: -1 }
+    }
+    if count + n <= s.limit {
+        for i in 0..n {
+            push(s.stamps, at)
+        }
+        return Decision { allowed: true, remaining: s.limit - count - n, retry_after: 0 }
+    }
+    // The (count + n - limit)-th oldest stamp must expire first.
+    let idx = s.head + ((count + n - s.limit - 1) as i32)
+    return Decision { allowed: false, remaining: s.limit - count, retry_after: s.stamps[idx] + s.window - at }
+}
+
+/// The bytes of storage: 8 per remembered request.
+pub fn sliding_log_memory_bytes(s: &SlidingLog) -> i64 {
+    return seq_i64_bytes(&s.stamps)
+}
+
+/// Encode the log (kind 'l', version 1): only the stamps still inside the window of the last request.
+pub fn sliding_log_to_bytes(s: &SlidingLog) -> bytes {
+    var out = frame_start('l', 1)
+    put_i64(&mut out, s.limit)
+    put_i64(&mut out, s.window)
+    put_i64(&mut out, s.last)
+    put_bool(&mut out, s.started)
+    var live: [i64] = seq_new()
+    for i in s.head..len(s.stamps) {
+        if s.stamps[i] > s.last - s.window {
+            push(live, s.stamps[i])
+        }
+    }
+    put_i32(&mut out, len(live))
+    for v in live {
+        put_i64(&mut out, v)
+    }
+    frame_finish(&mut out)
+    return out
+}
+
+/// Decode a log written by `sliding_log_to_bytes`. Checks that the stamps are in order, not after the last request, and no more than `limit`.
+pub fn sliding_log_from_bytes(data: &[u8]) -> Result<SlidingLog, DoloError> {
+    var r = frame_open(data, 'l', 1)?
+    let limit = get_i64(&mut r, data)
+    let window = get_i64(&mut r, data)
+    let last = get_i64(&mut r, data)
+    let started = get_bool(&mut r, data)
+    let n = get_i32(&mut r, data)
+    if !r.ok {
+        return Result::Err(DoloError::Truncated)
+    }
+    if limit < 1 || limit > 16777216 || window < 1 || window > two62() || n < 0 || (n as i64) > limit || !can_read(&r, n as i64, 8) {
+        return Result::Err(DoloError::Corrupt)
+    }
+    var stamps: [i64] = seq_new()
+    for i in 0..n {
+        let v = get_i64(&mut r, data)
+        if v > last || (i > 0 && v < stamps[i - 1]) {
+            return Result::Err(DoloError::Corrupt)
+        }
+        push(stamps, v)
+    }
+    if !frame_done(&r) {
+        return Result::Err(frame_error(&r))
+    }
+    return Result::Ok(SlidingLog { stamps: stamps, head: 0, limit: limit, window: window, last: last, started: started })
+}
+
+/// A sliding-window counter: counts requests in fixed windows of `window` time units and estimates the count over the last `window` as the current window's count plus the previous window's count weighted by how much of it the sliding window still covers. Constant memory; the estimate assumes the previous window's requests were spread evenly. Allows a request when the estimate plus the request stays within `limit`.
+pub struct SlidingWindow {
+    limit: i64,
+    window: i64,
+    start: i64,
+    cur: i64,
+    prev: i64,
+    last: i64,
+    started: bool,
+}
+
+/// A counter allowing about `limit` requests per `window` time units. Both at least 1, limit times window at most 2^62; `InvalidArgument` otherwise.
+pub fn sliding_window_new(limit: i64, window: i64) -> Result<SlidingWindow, DoloError> {
+    if limit < 1 || window < 1 || limit > two62() / window {
+        return Result::Err(DoloError::InvalidArgument)
+    }
+    return Result::Ok(SlidingWindow { limit: limit, window: window, start: 0, cur: 0, prev: 0, last: 0, started: false })
+}
+
+fn floor_to(x: i64, w: i64) -> i64 {
+    var q = x / w
+    if x % w != 0 && x < 0 {
+        q = q - 1
+    }
+    return q * w
+}
+
+fn sw_advance(s: &mut SlidingWindow, now0: i64) -> i64 {
+    if !s.started {
+        s.started = true
+        s.start = floor_to(now0, s.window)
+        s.last = now0
+        return now0
+    }
+    var now = now0
+    if now < s.last {
+        now = s.last
+    }
+    s.last = now
+    if now - s.start >= s.window {
+        if now - s.start < 2 * s.window {
+            s.prev = s.cur
+        } else {
+            s.prev = 0
+        }
+        s.cur = 0
+        s.start = floor_to(now, s.window)
+    }
+    return now
+}
+
+/// Admit `n` requests at time `now` if the sliding estimate allows.
+pub fn sliding_window_take(s: &mut SlidingWindow, n: i64, now: i64) -> Decision {
+    let at = sw_advance(s, now)
+    let e = at - s.start
+    let w = s.window
+    let weighted = s.prev * (w - e) + s.cur * w
+    let room = s.limit * w - weighted
+    if n < 0 || n > s.limit {
+        return Decision { allowed: false, remaining: room / w, retry_after: -1 }
+    }
+    if n * w <= room {
+        s.cur = s.cur + n
+        return Decision { allowed: true, remaining: (room - n * w) / w, retry_after: 0 }
+    }
+    var retry = s.start + w - at
+    if s.cur + n <= s.limit && s.prev > 0 {
+        let need_e = w - ((s.limit - s.cur - n) * w) / s.prev
+        if need_e - e < retry {
+            retry = need_e - e
+        }
+    }
+    if retry < 1 {
+        retry = 1
+    }
+    return Decision { allowed: false, remaining: room / w, retry_after: retry }
+}
+
+/// Encode the counter (kind 'w', version 1).
+pub fn sliding_window_to_bytes(s: &SlidingWindow) -> bytes {
+    var out = frame_start('w', 1)
+    put_i64(&mut out, s.limit)
+    put_i64(&mut out, s.window)
+    put_i64(&mut out, s.start)
+    put_i64(&mut out, s.cur)
+    put_i64(&mut out, s.prev)
+    put_i64(&mut out, s.last)
+    put_bool(&mut out, s.started)
+    frame_finish(&mut out)
+    return out
+}
+
+/// Decode a counter written by `sliding_window_to_bytes`.
+pub fn sliding_window_from_bytes(data: &[u8]) -> Result<SlidingWindow, DoloError> {
+    var r = frame_open(data, 'w', 1)?
+    let limit = get_i64(&mut r, data)
+    let window = get_i64(&mut r, data)
+    let start = get_i64(&mut r, data)
+    let cur = get_i64(&mut r, data)
+    let prev = get_i64(&mut r, data)
+    let last = get_i64(&mut r, data)
+    let started = get_bool(&mut r, data)
+    if !frame_done(&r) {
+        return Result::Err(frame_error(&r))
+    }
+    if limit < 1 || window < 1 || limit > two62() / window || cur < 0 || cur > limit || prev < 0 || prev > limit || floor_to(start, window) != start {
+        return Result::Err(DoloError::Corrupt)
+    }
+    if started && (last < start || last - start >= window) {
+        return Result::Err(DoloError::Corrupt)
+    }
+    return Result::Ok(SlidingWindow { limit: limit, window: window, start: start, cur: cur, prev: prev, last: last, started: started })
+}
+
+// ===========================================================================
+// Exponential decay
+// ===========================================================================
+
+/// An exponentially weighted moving average over evenly spaced samples: value = value + alpha (x - value), starting from the first sample.
+pub struct Ewma {
+    alpha: f64,
+    value: f64,
+    count: i64,
+}
+
+/// An average with smoothing factor `alpha` (0 < alpha <= 1; larger follows the data faster). `InvalidArgument` otherwise.
+pub fn ewma_new(alpha: f64) -> Result<Ewma, DoloError> {
+    if !(alpha > 0.0 && alpha <= 1.0) {
+        return Result::Err(DoloError::InvalidArgument)
+    }
+    return Result::Ok(Ewma { alpha: alpha, value: 0.0, count: 0 })
+}
+
+/// An average whose weights have the centre of mass of an N-sample simple moving average: alpha = 2 / (span + 1), as pandas' `span`. `span` at least 1.
+pub fn ewma_new_span(span: f64) -> Result<Ewma, DoloError> {
+    if !(span >= 1.0) || !is_finite(span) {
+        return Result::Err(DoloError::InvalidArgument)
+    }
+    return ewma_new(2.0 / (span + 1.0))
+}
+
+/// Add a sample. Returns `false`, changing nothing, for NaN or an infinity.
+pub fn ewma_add(e: &mut Ewma, x: f64) -> bool {
+    if !is_finite(x) {
+        return false
+    }
+    if e.count == 0 {
+        e.value = x
+    } else {
+        e.value = e.value + e.alpha * (x - e.value)
+    }
+    e.count = e.count + 1
+    return true
+}
+
+/// The current average (0 before the first sample).
+pub fn ewma_value(e: &Ewma) -> f64 {
+    return e.value
+}
+
+/// Encode the average (kind 'e', version 1).
+pub fn ewma_to_bytes(e: &Ewma) -> bytes {
+    var out = frame_start('e', 1)
+    put_f64(&mut out, e.alpha)
+    put_f64(&mut out, e.value)
+    put_i64(&mut out, e.count)
+    frame_finish(&mut out)
+    return out
+}
+
+/// Decode an average written by `ewma_to_bytes`.
+pub fn ewma_from_bytes(data: &[u8]) -> Result<Ewma, DoloError> {
+    var r = frame_open(data, 'e', 1)?
+    let alpha = get_f64(&mut r, data)
+    let value = get_f64(&mut r, data)
+    let count = get_i64(&mut r, data)
+    if !frame_done(&r) {
+        return Result::Err(frame_error(&r))
+    }
+    if !(alpha > 0.0 && alpha <= 1.0) || !is_finite(value) || count < 0 {
+        return Result::Err(DoloError::Corrupt)
+    }
+    return Result::Ok(Ewma { alpha: alpha, value: value, count: count })
+}
+
+/// A time-decayed moving average for samples at irregular times: a sample `dt` time units after the previous one moves the average by alpha = 1 - e^(-dt / tau) of the way towards it. `tau` is the time constant (the average forgets 63% of its past every tau time units); a half-life h is tau = h / ln 2. A sample at the same time as the previous one has weight 0.
+pub struct DecayAvg {
+    tau: f64,
+    value: f64,
+    last: i64,
+    count: i64,
+}
+
+/// An average with time constant `tau` (positive and finite). `InvalidArgument` otherwise.
+pub fn decay_avg_new(tau: f64) -> Result<DecayAvg, DoloError> {
+    if !(tau > 0.0) || !is_finite(tau) {
+        return Result::Err(DoloError::InvalidArgument)
+    }
+    return Result::Ok(DecayAvg { tau: tau, value: 0.0, last: 0, count: 0 })
+}
+
+/// Add sample `x` taken at time `now`. A `now` before the previous sample's counts as the same time. Returns `false`, changing nothing, for NaN or an infinity.
+pub fn decay_avg_add(a: &mut DecayAvg, x: f64, now: i64) -> bool {
+    if !is_finite(x) {
+        return false
+    }
+    if a.count == 0 {
+        a.value = x
+        a.last = now
+    } else if now > a.last {
+        let dt = (now - a.last) as f64
+        let alpha = 1.0 - exp(-dt / a.tau)
+        a.value = a.value + alpha * (x - a.value)
+        a.last = now
+    }
+    a.count = a.count + 1
+    return true
+}
+
+/// The current average (0 before the first sample).
+pub fn decay_avg_value(a: &DecayAvg) -> f64 {
+    return a.value
+}
+
+/// Encode the average (kind 'a', version 1).
+pub fn decay_avg_to_bytes(a: &DecayAvg) -> bytes {
+    var out = frame_start('a', 1)
+    put_f64(&mut out, a.tau)
+    put_f64(&mut out, a.value)
+    put_i64(&mut out, a.last)
+    put_i64(&mut out, a.count)
+    frame_finish(&mut out)
+    return out
+}
+
+/// Decode an average written by `decay_avg_to_bytes`.
+pub fn decay_avg_from_bytes(data: &[u8]) -> Result<DecayAvg, DoloError> {
+    var r = frame_open(data, 'a', 1)?
+    let tau = get_f64(&mut r, data)
+    let value = get_f64(&mut r, data)
+    let last = get_i64(&mut r, data)
+    let count = get_i64(&mut r, data)
+    if !frame_done(&r) {
+        return Result::Err(frame_error(&r))
+    }
+    if !(tau > 0.0) || !is_finite(tau) || !is_finite(value) || count < 0 {
+        return Result::Err(DoloError::Corrupt)
+    }
+    return Result::Ok(DecayAvg { tau: tau, value: value, last: last, count: count })
+}
+
+/// An exponentially decaying counter: every amount added loses half its weight per `half_life` time units. The value at time t is the sum over additions of amount * 2^(-(t - time added) / half_life). `value / tau` (tau = half_life / ln 2) is an exponentially weighted event rate per time unit.
+pub struct DecayCounter {
+    tau: f64,
+    value: f64,
+    last: i64,
+    started: bool,
+}
+
+/// A counter whose additions halve every `half_life` time units (positive and finite). `InvalidArgument` otherwise.
+pub fn decay_counter_new(half_life: f64) -> Result<DecayCounter, DoloError> {
+    if !(half_life > 0.0) || !is_finite(half_life) {
+        return Result::Err(DoloError::InvalidArgument)
+    }
+    return Result::Ok(DecayCounter { tau: half_life / ln2(), value: 0.0, last: 0, started: false })
+}
+
+fn dc_value_at(c: &DecayCounter, now: i64) -> f64 {
+    if !c.started || now <= c.last {
+        return c.value
+    }
+    return c.value * exp(-((now - c.last) as f64) / c.tau)
+}
+
+/// Add `amount` at time `now`. A `now` before the latest time seen counts as that time. Returns `false`, changing nothing, for NaN or an infinity.
+pub fn decay_counter_add(c: &mut DecayCounter, amount: f64, now: i64) -> bool {
+    if !is_finite(amount) {
+        return false
+    }
+    c.value = dc_value_at(c, now) + amount
+    if !c.started || now > c.last {
+        c.last = now
+    }
+    c.started = true
+    return true
+}
+
+/// The decayed total at time `now`, without changing the counter.
+pub fn decay_counter_value(c: &DecayCounter, now: i64) -> f64 {
+    return dc_value_at(c, now)
+}
+
+/// The exponentially weighted rate at time `now`: the decayed total over tau, in events per time unit.
+pub fn decay_counter_rate(c: &DecayCounter, now: i64) -> f64 {
+    return dc_value_at(c, now) / c.tau
+}
+
+/// Encode the counter (kind 'd', version 1).
+pub fn decay_counter_to_bytes(c: &DecayCounter) -> bytes {
+    var out = frame_start('d', 1)
+    put_f64(&mut out, c.tau)
+    put_f64(&mut out, c.value)
+    put_i64(&mut out, c.last)
+    put_bool(&mut out, c.started)
+    frame_finish(&mut out)
+    return out
+}
+
+/// Decode a counter written by `decay_counter_to_bytes`.
+pub fn decay_counter_from_bytes(data: &[u8]) -> Result<DecayCounter, DoloError> {
+    var r = frame_open(data, 'd', 1)?
+    let tau = get_f64(&mut r, data)
+    let value = get_f64(&mut r, data)
+    let last = get_i64(&mut r, data)
+    let started = get_bool(&mut r, data)
+    if !frame_done(&r) {
+        return Result::Err(frame_error(&r))
+    }
+    if !(tau > 0.0) || !is_finite(tau) || !is_finite(value) {
+        return Result::Err(DoloError::Corrupt)
+    }
+    return Result::Ok(DecayCounter { tau: tau, value: value, last: last, started: started })
+}
+
+/// A load average computed exactly as the Linux kernel's `calc_load` does: fixed point with 11 fractional bits, updated once per sampling interval with load = (load * e + active * (2048 - e)) / 2048, rounding up while the load rises. `e` is 2048 / exp(interval / period) rounded; Linux samples every 5 seconds with e = 1884, 2014 and 2037 for its 1-, 5- and 15-minute averages.
+pub struct LoadAvg {
+    exp_fixed: i64,
+    load: i64,
+}
+
+/// A load average for samples every `interval` time units decaying with time constant `period` (both positive, interval less than 100 times period): `load_avg_new(5, 60)` is Linux's 1-minute average, with e = 1884. `InvalidArgument` otherwise.
+pub fn load_avg_new(interval: i64, period: i64) -> Result<LoadAvg, DoloError> {
+    if interval < 1 || period < 1 || interval / period >= 100 {
+        return Result::Err(DoloError::InvalidArgument)
+    }
+    let e = std::round(2048.0 / exp((interval as f64) / (period as f64))) as i64
+    return load_avg_new_fixed(e)
+}
+
+/// A load average with the fixed-point decay factor `exp_fixed` given directly (0 to 2048: 1884, 2014 and 2037 are Linux's EXP_1, EXP_5 and EXP_15). `InvalidArgument` otherwise.
+pub fn load_avg_new_fixed(exp_fixed: i64) -> Result<LoadAvg, DoloError> {
+    if exp_fixed < 0 || exp_fixed > 2048 {
+        return Result::Err(DoloError::InvalidArgument)
+    }
+    return Result::Ok(LoadAvg { exp_fixed: exp_fixed, load: 0 })
+}
+
+/// Fold in one sample: `active` runnable tasks (negative counts as 0; at most 2^40).
+pub fn load_avg_sample(l: &mut LoadAvg, active: i64) {
+    var a = active
+    if a < 0 {
+        a = 0
+    }
+    if a > 1099511627776 {
+        a = 1099511627776
+    }
+    let act = a * 2048
+    var nl = l.load * l.exp_fixed + act * (2048 - l.exp_fixed)
+    if act >= l.load {
+        nl = nl + 2047
+    }
+    l.load = nl / 2048
+}
+
+/// The load average as a number (the fixed-point value over 2048).
+pub fn load_avg_value(l: &LoadAvg) -> f64 {
+    return (l.load as f64) / 2048.0
+}
+
+/// The load average in hundredths, rounded as `/proc/loadavg` prints it: `load_avg_hundredths` 123 is printed as 1.23.
+pub fn load_avg_hundredths(l: &LoadAvg) -> i64 {
+    // LOAD_INT * 100 + LOAD_FRAC, where the kernel adds FIXED_1/200 first.
+    let x = l.load + 10
+    return (x >> 11) * 100 + (((x & 2047) * 100) >> 11)
+}
+
+/// Encode the load average (kind 'L', version 1).
+pub fn load_avg_to_bytes(l: &LoadAvg) -> bytes {
+    var out = frame_start('L', 1)
+    put_i64(&mut out, l.exp_fixed)
+    put_i64(&mut out, l.load)
+    frame_finish(&mut out)
+    return out
+}
+
+/// Decode a load average written by `load_avg_to_bytes`.
+pub fn load_avg_from_bytes(data: &[u8]) -> Result<LoadAvg, DoloError> {
+    var r = frame_open(data, 'L', 1)?
+    let e = get_i64(&mut r, data)
+    let load = get_i64(&mut r, data)
+    if !frame_done(&r) {
+        return Result::Err(frame_error(&r))
+    }
+    if e < 0 || e > 2048 || load < 0 || load > 2251799813685248 {
+        return Result::Err(DoloError::Corrupt)
+    }
+    return Result::Ok(LoadAvg { exp_fixed: e, load: load })
+}

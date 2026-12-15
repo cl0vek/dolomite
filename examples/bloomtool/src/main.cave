@@ -1,0 +1,221 @@
+// bloomtool: build, query, inspect and combine Bloom filter files.
+//
+//     bloomtool build FILE N P < items      filter for N items at false-positive rate P
+//     bloomtool add FILE < items            add more items to an existing filter
+//     bloomtool query FILE < lines          print the lines that may be in the filter
+//     bloomtool missing FILE < lines        print the lines that are certainly not in it
+//     bloomtool info FILE                   size, hash count, fill and estimates
+//     bloomtool union OUT A B               OUT = A or B (same size, hashes and seed)
+//
+// Items are lines of standard input. Filter files use dolomite's checked
+// encoding, so a damaged or foreign file is reported, never misread.
+
+use std::Result
+use dolomite::Bloom
+
+fn err(msg: &str) -> i32 {
+    let w = fs::write_str(2, "bloomtool: ")
+    let w2 = fs::write_str(2, msg)
+    let w3 = fs::write_str(2, "\n")
+    return 1
+}
+
+fn usage() -> i32 {
+    let w = fs::write_str(2, "usage: bloomtool build FILE N P | add FILE | query FILE | missing FILE | info FILE | union OUT A B\n")
+    return 2
+}
+
+fn arg(i: i32) -> bytes {
+    var a: bytes = seq_new()
+    let g = args::get(i, &mut a)
+    return a
+}
+
+fn is(a: &bytes, s: &str) -> bool {
+    var b: bytes = seq_new()
+    std::append_str(&mut b, s)
+    return std::bytes_eq(a, &b)
+}
+
+// Read a filter file: 0 on success, else an exit status after a message.
+fn load(path: &bytes, out: &mut [Bloom]) -> i32 {
+    match fs::read_all_bytes(path) {
+        Ok(data) => {
+            match dolomite::bloom_from_bytes(&data) {
+                Ok(b) => {
+                    push(out, b)
+                    return 0
+                }
+                Err(e) => {
+                    let m = dolomite::error_message(e)
+                    return err(&m)
+                }
+            }
+        }
+        Err(e) => { return err("cannot read the filter file") }
+    }
+}
+
+fn save(path: &bytes, b: &Bloom) -> i32 {
+    let data = dolomite::bloom_to_bytes(b)
+    match fs::create_or_truncate_bytes(path) {
+        Ok(f) => {
+            let fd = fs::into_fd(f)
+            let ok = fs::write_all(fd, &data)
+            let c = fs::close_fd(fd)
+            if !ok || c != 0 {
+                return err("cannot write the filter file")
+            }
+            return 0
+        }
+        Err(e) => { return err("cannot create the filter file") }
+    }
+}
+
+// Calls `action` on every line of standard input: 0 add, 1 print if
+// present, 2 print if absent. Returns the number of lines printed or added.
+fn each_line(b: &mut Bloom, action: i32) -> i64 {
+    var input: bytes = seq_new()
+    match fs::read_stdin(&mut input) {
+        Ok(k) => { }
+        Err(e) => { return -1 }
+    }
+    var out: bytes = seq_new()
+    var count: i64 = 0
+    var start = 0
+    let n = len(input)
+    for i in 0..n + 1 {
+        if i == n || input[i] == '\n' {
+            if i < n || i > start {
+                let line = input[start:i]
+                if action == 0 {
+                    let a = dolomite::bloom_add(b, line)
+                    count += 1
+                } else {
+                    let hit = dolomite::bloom_contains(b, line)
+                    if (action == 1) == hit {
+                        for c in line { push(out, c) }
+                        push(out, '\n')
+                        count += 1
+                    }
+                }
+            }
+            start = i + 1
+        }
+        if len(out) > 65536 {
+            let w = fs::write_all(1, &out)
+            out = seq_new()
+        }
+    }
+    let w = fs::write_all(1, &out)
+    return count
+}
+
+fn info(b: &Bloom) {
+    var out: bytes = seq_new()
+    std::append_str(&mut out, "bits               ")
+    std::append_i64_decimal(&mut out, b.bits)
+    std::append_str(&mut out, "\nhash functions     ")
+    std::append_i64_decimal(&mut out, b.k as i64)
+    std::append_str(&mut out, "\nitems added        ")
+    std::append_i64_decimal(&mut out, dolomite::bloom_len(b))
+    std::append_str(&mut out, "\nbits set           ")
+    std::append_i64_decimal(&mut out, dolomite::bloom_bit_count(b))
+    std::append_str(&mut out, "\nitems (from fill)  ")
+    std::append_f64_fixed(&mut out, dolomite::bloom_estimate_count(b), 0)
+    std::append_str(&mut out, "\nfalse positives    ")
+    std::append_f64_fixed(&mut out, 100.0 * dolomite::bloom_current_fpp(b), 4)
+    std::append_str(&mut out, "% (from fill)\nmemory             ")
+    std::append_i64_decimal(&mut out, dolomite::bloom_memory_bytes(b))
+    std::append_str(&mut out, " bytes\n")
+    let w = fs::write_all(1, &out)
+}
+
+fn main() -> i32 {
+    if args::count() < 3 {
+        return usage()
+    }
+    let cmd = arg(1)
+    let path = arg(2)
+    if is(&cmd, "build") {
+        if args::count() != 5 {
+            return usage()
+        }
+        let ns = arg(3)
+        let ps = arg(4)
+        var n: i64 = -1
+        var p = -1.0
+        match std::parse_i64_decimal(&ns) {
+            Some(v) => { n = v }
+            None => { }
+        }
+        match std::parse_f64(&ps) {
+            Some(v) => { p = v }
+            None => { }
+        }
+        match dolomite::bloom_new(n, p, 0) {
+            Ok(b0) => {
+                var b = b0
+                if each_line(&mut b, 0) < 0 {
+                    return err("cannot read standard input")
+                }
+                return save(&path, &b)
+            }
+            Err(e) => { return err("N must be at least 1 and P between 0 and 1 (exclusive)") }
+        }
+    }
+    var fs1: [Bloom] = seq_new()
+    if is(&cmd, "union") {
+        if args::count() != 5 {
+            return usage()
+        }
+        let pa = arg(3)
+        let pb = arg(4)
+        var both: [Bloom] = seq_new()
+        let s1 = load(&pa, &mut both)
+        if s1 != 0 { return s1 }
+        let s2 = load(&pb, &mut both)
+        if s2 != 0 { return s2 }
+        match pop(both) {
+            Some(b) => {
+                match pop(both) {
+                    Some(a0) => {
+                        var a = a0
+                        if !dolomite::bloom_union(&mut a, &b) {
+                            return err("the filters differ in size, hash count or seed")
+                        }
+                        return save(&path, &a)
+                    }
+                    None => { return 1 }
+                }
+            }
+            None => { return 1 }
+        }
+    }
+    if args::count() != 3 {
+        return usage()
+    }
+    let s = load(&path, &mut fs1)
+    if s != 0 { return s }
+    match pop(fs1) {
+        Some(b0) => {
+            var b = b0
+            if is(&cmd, "info") {
+                info(&b)
+                return 0
+            }
+            if is(&cmd, "add") {
+                if each_line(&mut b, 0) < 0 { return err("cannot read standard input") }
+                return save(&path, &b)
+            }
+            if is(&cmd, "query") || is(&cmd, "missing") {
+                var action = 1
+                if is(&cmd, "missing") { action = 2 }
+                if each_line(&mut b, action) < 0 { return err("cannot read standard input") }
+                return 0
+            }
+            return usage()
+        }
+        None => { return 1 }
+    }
+}
